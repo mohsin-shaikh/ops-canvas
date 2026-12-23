@@ -15,6 +15,7 @@ import {
 } from "./timeline-model"
 import { layoutOf, timeline, type TimelineView } from "./timeline-primitive"
 import "./action-timeline.css"
+import { CalendarCheckIcon, MagnifyingGlassMinusIcon, MagnifyingGlassPlusIcon } from "../icons"
 
 const Parts = createParts(timeline, {
   header: "div",
@@ -310,13 +311,14 @@ export function ActionTimeline({
         <>
           <div className="tl-toolbar">
             <button type="button" className="tl-button" onClick={() => handle.api.today()}>
+              <CalendarCheckIcon size={14} />
               Today
             </button>
             <button type="button" className="tl-button tl-square" aria-label="Zoom out" onClick={() => handle.api.zoomBy(0.8)}>
-              −
+              <MagnifyingGlassMinusIcon size={14} />
             </button>
             <button type="button" className="tl-button tl-square" aria-label="Zoom in" onClick={() => handle.api.zoomBy(1.25)}>
-              +
+              <MagnifyingGlassPlusIcon size={14} />
             </button>
             <ul className="tl-legend" aria-label="Legend">
               <li data-kind="late">Overdue (days late)</li>

@@ -13,6 +13,7 @@ import {
   MenuTrigger,
 } from "@ui-sdk/react/menu"
 import type { Template } from "../../lib/templates"
+import { CaretDownIcon, CheckIcon, CodeIcon, DownloadSimpleIcon, UploadSimpleIcon } from "../icons"
 
 export interface SheetMenuProps {
   /** The sheet's name. Truncated on the trigger; the full name is in its title. */
@@ -50,9 +51,7 @@ export function SheetMenu({
         className={className}
       >
         <span className="max-w-48 truncate">{name}</span>
-        <span aria-hidden="true" className="text-muted">
-          ▾
-        </span>
+        <CaretDownIcon size={12} className="text-muted" />
       </MenuTrigger>
       <MenuContent
         side="bottom"
@@ -65,15 +64,17 @@ export function SheetMenu({
           <MenuItem
             value="upload"
             onSelect={() => onUpload()}
-            className="cursor-default rounded-md px-2 py-1.5 data-highlighted:bg-accent-soft"
+            className="flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 data-highlighted:bg-accent-soft"
           >
+            <UploadSimpleIcon className="text-muted" />
             Upload CSV…
           </MenuItem>
           <MenuItem
             value="export"
             onSelect={() => onExport()}
-            className="cursor-default rounded-md px-2 py-1.5 data-highlighted:bg-accent-soft"
+            className="flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 data-highlighted:bg-accent-soft"
           >
+            <DownloadSimpleIcon className="text-muted" />
             Export CSV
           </MenuItem>
           <MenuSeparator className="my-1 h-px bg-line" />
@@ -104,16 +105,7 @@ export function SheetMenu({
                           {rows} {rows === 1 ? "row" : "rows"}
                         </span>
                         <MenuItemIndicator keepMounted className="size-3.5 self-center text-accent data-unchecked:invisible">
-                          <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5">
-                            <path
-                              d="M3 8.5 6.5 12 13 4.5"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="2"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                            />
-                          </svg>
+                          <CheckIcon size={14} weight="bold" />
                         </MenuItemIndicator>
                       </span>
                       <span className="block text-muted">{template.description}</span>
@@ -130,8 +122,9 @@ export function SheetMenu({
           <MenuItem
             value="source"
             render={<a href={sourceUrl} target="_blank" rel="noreferrer" />}
-            className="cursor-default rounded-md px-2 py-1.5 data-highlighted:bg-accent-soft"
+            className="flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 data-highlighted:bg-accent-soft"
           >
+            <CodeIcon className="text-muted" />
             Source code (AGPL-3.0)
           </MenuItem>
         </div>

@@ -1,6 +1,7 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, type KeyboardEvent, type ReactNode } from "react"
 import { button } from "../agent-panel/agent-runner"
 import type { ChatEntry, ChatLink, ChatOutcome } from "../../types/chat"
+import { ArrowCounterClockwiseIcon, ArrowRightIcon, CalendarDotsIcon, CheckIcon, ChecksIcon, ClockIcon, FlaskIcon, FlowArrowIcon, NotePencilIcon, TableIcon, TrashIcon, XIcon, type Icon } from "../icons"
 
 export interface ChatDrawerProps {
   entries: ChatEntry[]
@@ -17,6 +18,19 @@ export interface ChatDrawerProps {
   children: ReactNode
 }
 
+const viewIcons: Record<ChatLink["target"]["view"], Icon> = {
+  grid: TableIcon,
+  timeline: CalendarDotsIcon,
+  automation: FlowArrowIcon,
+}
+
+const outcomeIcons: Record<ChatOutcome, Icon> = {
+  approved: ChecksIcon,
+  undone: ArrowCounterClockwiseIcon,
+  applied: CheckIcon,
+  discarded: TrashIcon,
+}
+
 const outcomeText: Record<ChatOutcome, string> = {
   approved: "Approved",
   undone: "Undone",
@@ -29,10 +43,10 @@ function stateOf(entry: ChatEntry, waiting: boolean) {
   if (entry.status === "working") return undefined
   if (waiting) {
     return entry.dry
-      ? { text: "Preview, not applied", className: "bg-agent" }
-      : { text: "Waiting for review", className: "bg-[#f2eeff]" }
+      ? { text: "Preview, not applied", icon: FlaskIcon, className: "bg-agent" }
+      : { text: "Waiting for review", icon: ClockIcon, className: "bg-[#f2eeff]" }
   }
-  return entry.outcome ? { text: outcomeText[entry.outcome], className: "" } : undefined
+  return entry.outcome ? { text: outcomeText[entry.outcome], icon: outcomeIcons[entry.outcome], className: "" } : undefined
 }
 
 interface RowProps {
@@ -40,6 +54,11 @@ interface RowProps {
   links: ChatLink[]
   waiting: boolean
   onShow(link: ChatLink): void
+}
+
+function ViewIcon({ view }: { view: ChatLink["target"]["view"] }) {
+  const Glyph = viewIcons[view]
+  return <Glyph size={14} className="text-muted" />
 }
 
 const Row = memo(function Row({ entry, links, waiting, onShow }: RowProps) {
@@ -55,7 +74,8 @@ const Row = memo(function Row({ entry, links, waiting, onShow }: RowProps) {
       </p>
       <div className="flex flex-col gap-1.5">
         {entry.dry && (
-          <span className="self-start rounded-sm border border-dashed border-[#8a5a00] bg-agent px-1.5 text-[11px] leading-4">
+          <span className="inline-flex items-center gap-1 self-start rounded-sm border border-dashed border-[#8a5a00] bg-agent px-1.5 text-[11px] leading-4">
+            <FlaskIcon size={12} />
             Dry run
           </span>
         )}
@@ -66,20 +86,25 @@ const Row = memo(function Row({ entry, links, waiting, onShow }: RowProps) {
           <div className="overflow-hidden rounded-lg border border-line">
             {links.map((link) => (
               <div key={link.id} className="flex items-center gap-2 border-t border-line px-3 py-1.5 first:border-t-0">
+                <ViewIcon view={link.target.view} />
                 <span className="min-w-0 [overflow-wrap:anywhere]">{link.label}</span>
                 <span className="min-w-0 text-muted">{link.detail}</span>
                 <button
                   type="button"
                   aria-label={`Show ${link.label}`}
                   onClick={() => onShow(link)}
-                  className="ml-auto shrink-0 rounded-sm px-1.5 text-accent hover:bg-accent-soft"
+                  className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-sm px-1.5 text-accent hover:bg-accent-soft"
                 >
                   Show
+                  <ArrowRightIcon size={12} />
                 </button>
               </div>
             ))}
             {state && (
-              <div className={`border-t border-line px-3 py-1.5 ${state.className}`}>{state.text}</div>
+              <div className={`flex items-center gap-2 border-t border-line px-3 py-1.5 ${state.className}`}>
+                <state.icon size={14} className="text-muted" />
+                {state.text}
+              </div>
             )}
           </div>
         )}
@@ -157,9 +182,11 @@ export function ChatDrawer({
           disabled={newChatDisabled || entries.length === 0}
           onClick={onNewChat}
         >
+          <NotePencilIcon size={14} />
           New chat
         </button>
         <button type="button" className={button} onClick={onClose}>
+          <XIcon size={14} />
           Close
         </button>
       </header>

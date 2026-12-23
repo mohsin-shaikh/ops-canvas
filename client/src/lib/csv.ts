@@ -225,7 +225,8 @@ function estimateWidth(label: string, values: string[]): number {
   }
   // Empty columns are usually about to be filled in, so leave room for text.
   if (longest === 0 && !/flag/i.test(label)) return 220
-  const chars = Math.max(label.length * 0.9, Math.min(longest, MAX_TEXT_SAMPLE) * 0.85)
+  // The header also holds the type icon, about 2.5 characters wide.
+  const chars = Math.max(label.length * 0.9 + 2.5, Math.min(longest, MAX_TEXT_SAMPLE) * 0.85)
   return Math.round(Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, chars * 8 + 32)))
 }
 

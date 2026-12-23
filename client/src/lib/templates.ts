@@ -26,8 +26,8 @@ const overdueInvoices = buildSheet(
   "Overdue QuickBooks Invoices",
   [
     ["Customer", "text", 210],
-    ["Invoice Amount", "currency", 130],
-    ["Days Overdue", "number", 115],
+    ["Invoice Amount", "currency", 145],
+    ["Days Overdue", "number", 135],
     ["Notes", "text", 310],
     ["Category", "text", 150],
     ["Follow-Up Action", "text", 330],

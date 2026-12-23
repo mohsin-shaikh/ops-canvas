@@ -22,8 +22,8 @@ export const sampleSheet: Sheet = {
   name: "Overdue invoices",
   columns: [
     { key: "customer", label: "Customer", type: "text", width: 210 },
-    { key: "amount", label: "Invoice Amount", type: "currency", width: 130 },
-    { key: "overdue", label: "Days Overdue", type: "number", width: 115 },
+    { key: "amount", label: "Invoice Amount", type: "currency", width: 145 },
+    { key: "overdue", label: "Days Overdue", type: "number", width: 135 },
     { key: "notes", label: "Notes", type: "text", width: 310 },
     { key: "category", label: "Category", type: "text", width: 150 },
     { key: "followUp", label: "Follow-Up Action", type: "text", width: 330 },

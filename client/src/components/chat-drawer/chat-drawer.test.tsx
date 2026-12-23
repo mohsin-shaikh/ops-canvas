@@ -143,10 +143,10 @@ describe("ChatDrawer log", () => {
   })
 
   it("shows Working in muted text with no spinner while the entry works", () => {
-    const { container } = setup({ entries: [entry({ status: "working", text: "" })] })
+    setup({ entries: [entry({ status: "working", text: "" })] })
     const working = screen.getByText("Working…")
     expectClass(working, "text-muted")
-    expect(container.querySelector("svg, [role=progressbar], [aria-busy], .animate-spin")).toBeNull()
+    expect(screen.getByRole("log").querySelector("svg, [role=progressbar], [aria-busy], .animate-spin")).toBeNull()
   })
 
   it("marks a dry entry with a dashed amber tag", () => {

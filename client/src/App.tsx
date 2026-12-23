@@ -83,13 +83,14 @@ import type {
   OpsRow,
   Sheet,
 } from "./types/workspace"
+import { ArrowCounterClockwiseIcon, ArrowRightIcon, CalendarDotsIcon, ChatCircleIcon, CheckIcon, ChecksIcon, DownloadSimpleIcon, FileArrowUpIcon, FileTextIcon, FlowArrowIcon, GearSixIcon, PauseIcon, PlayIcon, SelectionAllIcon, SelectionSlashIcon, StopIcon, TableIcon, TrashIcon, UploadSimpleIcon, WarningCircleIcon, XIcon, type Icon } from "./components/icons"
 
 type View = "grid" | "timeline" | "automation"
 
-const views: { value: View; label: string }[] = [
-  { value: "grid", label: "Smart Grid" },
-  { value: "timeline", label: "Action Timeline" },
-  { value: "automation", label: "Automation Canvas" },
+const views: { value: View; label: string; icon: Icon }[] = [
+  { value: "grid", icon: TableIcon, label: "Smart Grid" },
+  { value: "timeline", icon: CalendarDotsIcon, label: "Action Timeline" },
+  { value: "automation", icon: FlowArrowIcon, label: "Automation Canvas" },
 ]
 
 const noSelection: GridSelection = { rowIds: [], cells: [] }
@@ -1331,47 +1332,51 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   }
 
   const commands: PaletteCommand[] = [
-    ...views.map(({ value, label }) => ({
+    ...views.map(({ value, label, icon }) => ({
       id: `view-${value}`,
+      icon,
       label: `Go to ${label}`,
       keywords: "switch tab view",
       run: () => setView(value),
     })),
-    { id: "upload", label: "Upload CSV", keywords: "import open file", run: () => files.open() },
-    { id: "export", label: "Export CSV", keywords: "download save", run: () => downloadCsv(sheet) },
+    { id: "upload", icon: UploadSimpleIcon, label: "Upload CSV", keywords: "import open file", run: () => files.open() },
+    { id: "export", icon: DownloadSimpleIcon, label: "Export CSV", keywords: "download save", run: () => downloadCsv(sheet) },
     {
       id: "select-empty",
+      icon: SelectionAllIcon,
       label: "Select all empty cells",
       run: () => inGrid((grid) => grid.select(emptyCells(base))),
     },
     {
       id: "clear",
+      icon: SelectionSlashIcon,
       label: "Clear selection",
       run: () => (view === "timeline" ? setTimelineSelection([]) : gridRef.current?.clearSelection()),
     },
-    { id: "settings", label: "Agent settings", keywords: "model batch dry run auto-approve", run: () => setPanelOpen(true) },
-    { id: "chat", label: chatOpen ? "Close chat" : "Open chat", keywords: "assistant log history requests results", run: toggleChat },
+    { id: "settings", icon: GearSixIcon, label: "Agent settings", keywords: "model batch dry run auto-approve", run: () => setPanelOpen(true) },
+    { id: "chat", icon: ChatCircleIcon, label: chatOpen ? "Close chat" : "Open chat", keywords: "assistant log history requests results", run: toggleChat },
     ...(hasPreview(preview) && !active && !flowing
       ? [
-          { id: "apply-preview", label: "Apply preview", keywords: "dry run", run: applyPreview },
-          { id: "discard-preview", label: "Discard preview", keywords: "dry run", run: () => void discard() },
+          { id: "apply-preview", icon: CheckIcon, label: "Apply preview", keywords: "dry run", run: applyPreview },
+          { id: "discard-preview", icon: TrashIcon, label: "Discard preview", keywords: "dry run", run: () => void discard() },
         ]
       : []),
     ...(pendingAgentCells.size
-      ? [{ id: "approve", label: "Approve all changes", keywords: "accept review", run: approve }]
+      ? [{ id: "approve", icon: ChecksIcon, label: "Approve all changes", keywords: "accept review", run: approve }]
       : []),
     ...(undoable || active
-      ? [{ id: "undo", label: "Undo last run", keywords: "revert agent", run: () => void undoRun() }]
+      ? [{ id: "undo", icon: ArrowCounterClockwiseIcon, label: "Undo last run", keywords: "revert agent", run: () => void undoRun() }]
       : []),
     ...(active && !flowing
       ? [
           job.status === "paused"
-            ? { id: "resume", label: "Resume agent", run: runner.resume }
-            : { id: "pause", label: "Pause agent", run: runner.pause },
+            ? { id: "resume", icon: PlayIcon, label: "Resume agent", run: runner.resume }
+            : { id: "pause", icon: PauseIcon, label: "Pause agent", run: runner.pause },
         ]
       : []),
     {
       id: "run-flow",
+      icon: PlayIcon,
       label: "Run flow",
       keywords: "workflow automation",
       run: () => {
@@ -1382,13 +1387,14 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     ...(flowing
       ? [
           flowRun.status === "paused"
-            ? { id: "resume-flow", label: "Resume flow", run: flow.resume }
-            : { id: "pause-flow", label: "Pause flow", run: flow.pause },
-          { id: "stop-flow", label: "Stop flow", run: flow.stop },
+            ? { id: "resume-flow", icon: PlayIcon, label: "Resume flow", run: flow.resume }
+            : { id: "pause-flow", icon: PauseIcon, label: "Pause flow", run: flow.pause },
+          { id: "stop-flow", icon: StopIcon, label: "Stop flow", run: flow.stop },
         ]
       : []),
     ...templates.map((item) => ({
       id: `template-${item.id}`,
+      icon: FileTextIcon,
       label: `Load template: ${item.name}`,
       keywords: "demo sample data",
       run: () => loadTemplate(item),
@@ -1399,6 +1405,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   const rowCommands: PaletteCommand[] = firstColumn
     ? sheet.rows.map((row) => ({
         id: `jump-${row.id}`,
+        icon: ArrowRightIcon,
         label: `Jump to ${row.cells[firstColumn.key] || "(blank)"}`,
         run: () => inGrid((grid) => grid.focusCell({ rowId: row.id, columnKey: firstColumn.key })),
       }))
@@ -1506,12 +1513,14 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
             className={button}
           />
           <TabsList aria-label="View" className="flex gap-0.5">
-            {views.map(({ value, label }) => (
+            {views.map(({ value, label, icon: ViewIcon }) => (
               <TabsTab
                 key={value}
                 value={value}
-                className="h-7 rounded-md px-2.5 whitespace-nowrap text-muted hover:text-ink data-selected:bg-accent-soft data-selected:font-medium data-selected:text-ink"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 whitespace-nowrap text-muted hover:text-ink data-selected:bg-accent-soft data-selected:font-medium data-selected:text-ink"
               >
+                {/* A narrow header has room for the names only. */}
+                <ViewIcon className="max-[1000px]:hidden" />
                 {label}
               </TabsTab>
             ))}
@@ -1531,6 +1540,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
               onClick={toggleChat}
               className={`${chatToggle} ${chatOpen ? "border-accent bg-accent-soft" : "border-line bg-surface"}`}
             >
+              <ChatCircleIcon />
               Chat
             </button>
           </div>
@@ -1538,8 +1548,10 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
 
         {importError && (
           <div role="alert" className="flex items-center gap-3 border-b border-line bg-red-50 px-3 py-1.5 text-red-800">
+            <WarningCircleIcon />
             <span className="flex-1">{importError}</span>
             <Button className={button} onClick={() => setImportError("")}>
+              <XIcon size={14} />
               Dismiss error
             </Button>
           </div>
@@ -1559,8 +1571,9 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
       >
         <FileInputDropzone
           target="document"
-          className="pointer-events-none fixed inset-0 z-50 hidden items-center justify-center border-2 border-dashed border-accent bg-accent-soft/90 text-base font-medium data-dragging:flex"
+          className="pointer-events-none fixed inset-0 z-50 hidden items-center justify-center gap-2 border-2 border-dashed border-accent bg-accent-soft/90 text-base font-medium data-dragging:flex"
         >
+          <FileArrowUpIcon size={24} />
           Drop a .csv file to replace this sheet
         </FileInputDropzone>
       </FileInput>
@@ -1661,7 +1674,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
             <ToastTitle className="flex-1" />
             <ToastAction className={button} />
             <ToastClose className={button} aria-label="Dismiss notification">
-              <span aria-hidden="true">✕</span>
+              <XIcon size={14} />
             </ToastClose>
           </Toast>
         )}

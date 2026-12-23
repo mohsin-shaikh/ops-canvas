@@ -6,6 +6,7 @@ import { isFlowActive } from "../../lib/flow-runner"
 import { looksLikeSettings } from "../../lib/settings"
 import type { AgentSettings } from "../../types/settings"
 import type { FlowRun } from "../../types/workflow"
+import { ArrowClockwiseIcon, ArrowCounterClockwiseIcon, CheckIcon, ChecksIcon, CpuIcon, FlaskIcon, PaperPlaneRightIcon, PauseIcon, PlayIcon, RowsIcon, ShieldCheckIcon, StopIcon, TrashIcon, XIcon } from "../icons"
 
 /** One tab's prompt. `submitted`: unchanged since it was sent, so Cmd+Z in the field undoes the run. */
 export interface Draft {
@@ -219,24 +220,28 @@ export function AgentBar(props: AgentBarProps) {
         className={button}
         onClick={props.flow.status === "paused" ? props.onResumeFlow : props.onPauseFlow}
       >
+        {props.flow.status === "paused" ? <PlayIcon size={14} weight="fill" /> : <PauseIcon size={14} weight="fill" />}
         {props.flow.status === "paused" ? "Resume" : "Pause"}
       </Button>
       <Button type="button" className={button} onClick={() => {
         focusPrompt()
         props.onStopFlow()
       }}>
+        <StopIcon size={14} weight="fill" />
         Stop
       </Button>
     </>
   ) : (
     <>
       <Button type="button" className={button} onClick={job.status === "paused" ? props.onResume : props.onPause}>
+        {job.status === "paused" ? <PlayIcon size={14} weight="fill" /> : <PauseIcon size={14} weight="fill" />}
         {job.status === "paused" ? "Resume" : "Pause"}
       </Button>
       <Button type="button" className={button} onClick={() => {
         focusPrompt()
         props.onStop()
       }}>
+        <StopIcon size={14} weight="fill" />
         Stop
       </Button>
     </>
@@ -251,6 +256,7 @@ export function AgentBar(props: AgentBarProps) {
         className={`${chip} ${chipOff} agent-chip`}
         onClick={(event) => props.onOpenSettings(event.currentTarget)}
       >
+        <CpuIcon size={14} />
         {props.modelLabel}
       </Button>
       <Button
@@ -261,6 +267,7 @@ export function AgentBar(props: AgentBarProps) {
         className={`${chip} ${chipOff} agent-chip`}
         onClick={(event) => props.onOpenSettings(event.currentTarget)}
       >
+        <RowsIcon size={14} />
         {count(props.batchSize, "row")}
       </Button>
       <Button
@@ -271,6 +278,7 @@ export function AgentBar(props: AgentBarProps) {
         className={`${chip} agent-chip ${chipOn(props.autoApprove, "border-accent bg-accent-soft text-ink")}`}
         onClick={props.onToggleAutoApprove}
       >
+        <ShieldCheckIcon size={14} />
         {`Auto-approve ${props.autoApprove ? "on" : "off"}`}
       </Button>
       <Button
@@ -281,6 +289,7 @@ export function AgentBar(props: AgentBarProps) {
         className={`${chip} agent-chip ${chipOn(props.dryRun, "border-dashed border-[#8a5a00] bg-agent text-ink")}`}
         onClick={props.onToggleDryRun}
       >
+        <FlaskIcon size={14} />
         {`Dry run ${props.dryRun ? "on" : "off"}`}
       </Button>
     </>
@@ -332,16 +341,21 @@ export function AgentBar(props: AgentBarProps) {
               props.onRetry()
             }}
           >
+            <ArrowClockwiseIcon size={14} />
             Retry
           </Button>
         )}
         {finished && (
           <Button
             type="button"
-            className={button}
+            className={`${button} ${chat ? "px-1.5!" : ""}`}
+            // The drawer has no room for the word beside the other buttons.
+            aria-label="Dismiss"
+            title={chat ? "Dismiss" : undefined}
             onClick={act(props.onDismiss)}
           >
-            Dismiss
+            <XIcon size={14} />
+            {!chat && "Dismiss"}
           </Button>
         )}
         {props.preview && (
@@ -352,6 +366,7 @@ export function AgentBar(props: AgentBarProps) {
               disabled={active || flowing}
               onClick={act(props.onApply)}
             >
+              <CheckIcon size={14} />
               Apply
             </Button>
             <Button
@@ -360,6 +375,7 @@ export function AgentBar(props: AgentBarProps) {
               aria-keyshortcuts={props.previewUndoNext ? "Meta+Z Control+Z" : undefined}
               onClick={act(props.onDiscard)}
             >
+              <TrashIcon size={14} />
               Discard
               {props.previewUndoNext && undoHint}
             </Button>
@@ -372,6 +388,7 @@ export function AgentBar(props: AgentBarProps) {
             aria-keyshortcuts={props.canvasUndoNext ? "Meta+Z Control+Z" : undefined}
             onClick={act(props.onUndoCanvas)}
           >
+            <ArrowCounterClockwiseIcon size={14} />
             Undo canvas change
             {props.canvasUndoNext && undoHint}
           </Button>
@@ -385,6 +402,7 @@ export function AgentBar(props: AgentBarProps) {
             }
             onClick={act(props.onUndo)}
           >
+            <ArrowCounterClockwiseIcon size={14} />
             Undo last run
             {!props.canvasUndoNext && !props.previewUndoNext && undoHint}
           </Button>
@@ -395,6 +413,7 @@ export function AgentBar(props: AgentBarProps) {
             className={props.preview ? button : `${button} ${primary}`}
             onClick={act(props.onApproveAll)}
           >
+            <ChecksIcon size={14} />
             Approve all
           </Button>
         )}
@@ -409,6 +428,7 @@ export function AgentBar(props: AgentBarProps) {
 
   const runNow = (
     <Button type="submit" disabled={blocked || !prompt.trim()} className={`${runButton} ${primary}`}>
+      <PlayIcon size={14} weight="fill" />
       Run
     </Button>
   )
@@ -452,6 +472,7 @@ export function AgentBar(props: AgentBarProps) {
                       disabled={blocked || !prompt.trim()}
                       className={`${runButton} ${primary}`}
                     >
+                      <PaperPlaneRightIcon size={14} weight="fill" />
                       Send
                     </Button>
                   )}
@@ -469,7 +490,7 @@ export function AgentBar(props: AgentBarProps) {
                 value={prompt}
                 onValueChange={(next) => setDraft(next, false)}
                 data-undo-run={submitted ? "" : undefined}
-                className="h-8 min-w-64 flex-1 rounded-md border border-line px-2 placeholder:text-muted"
+                className="h-8 min-w-40 flex-1 rounded-md border border-line px-2 placeholder:text-muted"
               />
               {running ? (
                 runControls

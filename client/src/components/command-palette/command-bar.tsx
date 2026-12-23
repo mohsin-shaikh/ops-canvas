@@ -16,11 +16,13 @@ import {
   DialogTrigger,
 } from "@ui-sdk/react/dialog"
 import { useRef, useState } from "react"
+import { MagnifyingGlassIcon, PaperPlaneRightIcon, type Icon } from "../icons"
 
 export interface PaletteCommand {
   id: string
   label: string
   keywords?: string
+  icon?: Icon
   run(): void
 }
 
@@ -42,7 +44,7 @@ function matches(command: PaletteCommand, words: string[]) {
 }
 
 const itemClass =
-  "flex cursor-default items-center rounded-md px-2 py-1.5 data-highlighted:bg-accent-soft data-disabled:text-muted"
+  "flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 data-highlighted:bg-accent-soft data-disabled:text-muted"
 
 export function CommandBar({ commands, rows, onAsk, askDisabled, className }: CommandBarProps) {
   const [open, setOpen] = useState(false)
@@ -61,9 +63,10 @@ export function CommandBar({ commands, rows, onAsk, askDisabled, className }: Co
     setOpen(false)
   }
 
-  const item = (command: PaletteCommand) => (
-    <CommandItem key={command.id} value={command.id} className={itemClass}>
-      {command.label}
+  const item = ({ id, label, icon: CommandIcon }: PaletteCommand) => (
+    <CommandItem key={id} value={id} className={itemClass}>
+      {CommandIcon && <CommandIcon className="text-muted" />}
+      {label}
     </CommandItem>
   )
 
@@ -83,6 +86,7 @@ export function CommandBar({ commands, rows, onAsk, askDisabled, className }: Co
       }}
     >
       <DialogTrigger shortcut="mod+k" className={className}>
+        <MagnifyingGlassIcon className="text-muted" />
         Commands
         <DialogShortcut className="text-muted" />
       </DialogTrigger>
@@ -90,11 +94,14 @@ export function CommandBar({ commands, rows, onAsk, askDisabled, className }: Co
       <DialogContent className="fixed top-20 left-1/2 m-0 w-[min(560px,calc(100vw-32px))] -translate-x-1/2 rounded-lg border border-line bg-surface p-2 text-ink shadow-xl">
         <DialogTitle className="sr-only">Command palette</DialogTitle>
         <Command query={query} onQueryChange={setQuery} filter={false} onAction={onAction}>
-          <CommandInput
-            aria-label="Search commands"
-            placeholder="Type a command, a row name, or an instruction"
-            className="h-9 w-full border-b border-line px-2 text-sm placeholder:text-muted"
-          />
+          <div className="relative">
+            <MagnifyingGlassIcon className="pointer-events-none absolute top-2.5 left-2 text-muted" />
+            <CommandInput
+              aria-label="Search commands"
+              placeholder="Type a command, a row name, or an instruction"
+              className="h-9 w-full border-b border-line pr-2 pl-8 text-sm placeholder:text-muted"
+            />
+          </div>
           <CommandEmpty className="px-2 py-3 text-muted empty:p-0">No commands found.</CommandEmpty>
           <CommandList className="mt-1 max-h-80 overflow-y-auto">
             {shownCommands.map(item)}
@@ -106,8 +113,11 @@ export function CommandBar({ commands, rows, onAsk, askDisabled, className }: Co
             )}
             {offerAsk && (
               <CommandItem value={askValue} disabled={askDisabled} className={itemClass}>
-                Ask agent: {text}
-                {askDisabled && " (a job is already running)"}
+                <PaperPlaneRightIcon className="text-muted" />
+                <span className="min-w-0">
+                  Ask agent: {text}
+                  {askDisabled && " (a job is already running)"}
+                </span>
               </CommandItem>
             )}
           </CommandList>

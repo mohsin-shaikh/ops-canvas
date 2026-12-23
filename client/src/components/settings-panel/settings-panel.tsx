@@ -22,6 +22,7 @@ import {
   type SettingsUpdate,
 } from "../../types/settings"
 import "./settings-panel.css"
+import { MinusIcon, PlusIcon, XIcon } from "../icons"
 
 export interface SettingsPanelProps {
   open: boolean
@@ -103,7 +104,10 @@ export function SettingsPanel({ open, onOpenChange, settings, onChange, models, 
             <DrawerTitle className="text-base font-semibold">Agent settings</DrawerTitle>
             <DrawerDescription className="text-muted">Used by the next run.</DrawerDescription>
           </div>
-          <DrawerClose className={`${stepButton} w-auto px-2.5`}>Close</DrawerClose>
+          <DrawerClose className={`${stepButton} w-auto gap-1.5 px-2.5`}>
+            <XIcon size={14} />
+            Close
+          </DrawerClose>
         </div>
 
         <Field className={sectionClass} data-changed={flash("model")}>
@@ -144,7 +148,7 @@ export function SettingsPanel({ open, onOpenChange, settings, onChange, models, 
                 disabled={settings.batchSize <= MIN_BATCH}
                 onClick={() => commitBatch(neighbours.less)}
               >
-                −
+                <MinusIcon size={14} />
               </button>
               <NumberInput
                 value={batchDraft}
@@ -167,7 +171,7 @@ export function SettingsPanel({ open, onOpenChange, settings, onChange, models, 
                 disabled={settings.batchSize >= MAX_BATCH}
                 onClick={() => commitBatch(neighbours.more)}
               >
-                +
+                <PlusIcon size={14} />
               </button>
             </div>
             <FieldDescription className="text-muted">Rows sent to the model at a time. Every selected row is still filled.</FieldDescription>

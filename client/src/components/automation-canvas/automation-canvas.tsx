@@ -27,6 +27,7 @@ import {
 } from "./canvas-model"
 import { canvas } from "./canvas-primitive"
 import "./automation-canvas.css"
+import { CheckIcon, CornersOutIcon, CpuIcon, FunnelIcon, LightningIcon, MagnifyingGlassMinusIcon, MagnifyingGlassPlusIcon, PaperPlaneTiltIcon, PauseIcon, PlayIcon, PlusIcon, StopIcon, TrashIcon, WarningCircleIcon, XIcon, type Icon } from "../icons"
 
 const Parts = createParts(canvas, {
   surface: "div",
@@ -44,21 +45,16 @@ const Parts = createParts(canvas, {
   close: "button",
 })
 
-const paths: Record<NodeKind | "check" | "alert", string> = {
-  trigger: "M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z",
-  filter: "M2 3h12l-4.5 5.5V13l-3-1.5V8.5z",
-  model: "M8 2l1.6 4.4L14 8l-4.4 1.6L8 14l-1.6-4.4L2 8l4.4-1.6z",
-  action: "M2.5 8h10M8.5 4l4 4-4 4",
-  check: "M3 8.5 6.5 12 13 4.5",
-  alert: "M8 3.5v5.5M8 12v.5",
+const kindIcons: Record<NodeKind, Icon> = {
+  trigger: LightningIcon,
+  filter: FunnelIcon,
+  model: CpuIcon,
+  action: PaperPlaneTiltIcon,
 }
 
-function Icon({ name }: { name: keyof typeof paths }) {
-  return (
-    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d={paths[name]} />
-    </svg>
-  )
+function KindIcon({ kind }: { kind: NodeKind }) {
+  const Glyph = kindIcons[kind]
+  return <Glyph size={14} />
 }
 
 function NodeCard({ node, workflow, columns, step }: { node: WorkflowNode; workflow: Workflow; columns: OpsColumn[]; step?: FlowStep }) {
@@ -76,13 +72,13 @@ function NodeCard({ node, workflow, columns, step }: { node: WorkflowNode; workf
     >
       <span className="ac-head">
         <span className="ac-icon">
-          <Icon name={node.kind} />
+          <KindIcon kind={node.kind} />
         </span>
         <span className="ac-kind">{kindNames[node.kind]}</span>
         {step?.status === "active" && <span className="ac-state">In progress</span>}
         {(step?.status === "done" || step?.status === "error") && (
           <span className="ac-state">
-            <Icon name={step.status === "done" ? "check" : "alert"} />
+            {step.status === "done" ? <CheckIcon size={14} weight="bold" /> : <WarningCircleIcon size={14} />}
             {step.status === "error" ? "Failed" : (rows ?? "Done")}
           </span>
         )}
@@ -276,6 +272,7 @@ function EditForm({ id, workflow, columns, save, destroy }: EditFormProps) {
       </fieldset>
       <div className="ac-actions">
         <button type="button" className="ac-button ac-delete" onClick={(event) => destroy(id, event.nativeEvent)}>
+          <TrashIcon size={14} />
           Delete step
         </button>
         <Parts.Close type="button" className="ac-button">
@@ -321,7 +318,10 @@ export function AutomationCanvas(props: AutomationCanvasProps) {
         added.current = handle.api.add(kind as NodeKind)
       }}
     >
-      <MenuTrigger className="ac-button">Add step</MenuTrigger>
+      <MenuTrigger className="ac-button">
+        <PlusIcon size={14} />
+        Add step
+      </MenuTrigger>
       <MenuContent
         className="ac-menu"
         align="start"
@@ -334,7 +334,7 @@ export function AutomationCanvas(props: AutomationCanvasProps) {
         {kinds.map((kind) => (
           <MenuItem key={kind} value={kind} className="ac-menu-item" data-kind={kind}>
             <span className="ac-icon">
-              <Icon name={kind} />
+              <KindIcon kind={kind} />
             </span>
             {kindNames[kind]}
           </MenuItem>
@@ -366,6 +366,7 @@ export function AutomationCanvas(props: AutomationCanvasProps) {
                   aria-describedby={!active && runDisabledReason ? "ac-why-not" : undefined}
                   onClick={() => (run.status === "running" ? props.onPause() : run.status === "paused" ? props.onResume() : props.onRun())}
                 >
+                  {run.status === "running" ? <PauseIcon size={14} weight="fill" /> : <PlayIcon size={14} weight="fill" />}
                   {run.status === "running" ? "Pause" : run.status === "paused" ? "Play" : "Run Flow"}
                 </button>
                 {active && (
@@ -377,6 +378,7 @@ export function AutomationCanvas(props: AutomationCanvasProps) {
                       primary.current?.focus()
                     }}
                   >
+                    <StopIcon size={14} weight="fill" />
                     Stop
                   </button>
                 )}
@@ -435,7 +437,7 @@ export function AutomationCanvas(props: AutomationCanvasProps) {
                   const [from, to] = edgeEnds(edge)
                   return (
                     <Parts.EdgeRemove className="ac-edge-remove" aria-label={`Remove connection from ${labelOf(from)} to ${labelOf(to)}`} title="Remove connection">
-                      ×
+                      <XIcon size={12} weight="bold" />
                     </Parts.EdgeRemove>
                   )
                 }}
@@ -452,12 +454,13 @@ export function AutomationCanvas(props: AutomationCanvasProps) {
 
           <div className="ac-zoom">
             <button type="button" className="ac-button ac-square" aria-label="Zoom out" onClick={() => handle.api.viewport.zoomBy(0.8)}>
-              −
+              <MagnifyingGlassMinusIcon size={14} />
             </button>
             <button type="button" className="ac-button ac-square" aria-label="Zoom in" onClick={() => handle.api.viewport.zoomBy(1.25)}>
-              +
+              <MagnifyingGlassPlusIcon size={14} />
             </button>
             <button type="button" className="ac-button" onClick={() => handle.api.fit()}>
+              <CornersOutIcon size={14} />
               Fit
             </button>
           </div>

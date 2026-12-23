@@ -83,7 +83,7 @@ it("names the trigger after the sheet and shows the full name in its title", () 
   const { trigger } = setup()
   expect(trigger.getAttribute("aria-label")).toBe(`Sheet: ${NAME}`)
   expect(trigger.getAttribute("title")).toBe(NAME)
-  expect(trigger.textContent).toContain("▾")
+  expect(trigger.querySelector("svg")).not.toBeNull()
 })
 
 it("lists upload, export, templates and source in order", async () => {

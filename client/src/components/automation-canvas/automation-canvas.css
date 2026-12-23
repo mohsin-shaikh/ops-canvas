@@ -136,6 +136,10 @@ g:hover > .ac-edge:not([data-selected]):not([data-active]) { stroke: var(--color
 }
 .ac-zoom { position: absolute; right: 8px; bottom: 8px; }
 .ac-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   height: 28px;
   padding: 0 10px;
   border: 1px solid var(--color-line);

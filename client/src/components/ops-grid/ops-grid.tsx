@@ -5,6 +5,7 @@ import { forwardRef, memo, useImperativeHandle, useRef, type CSSProperties } fro
 import type { GridSelection, OpsColumn, OpsGridHandle, OpsGridProps, OpsRow } from "../../types/workspace"
 import { HEADER, ROW_HEADER, ROW_HEIGHT, cellKey, opsGrid, parseKey } from "./ops-grid-primitive"
 import "./ops-grid.css"
+import { CurrencyDollarIcon, HashIcon, TextTIcon, ToggleLeftIcon, type Icon } from "../icons"
 
 const Parts = createParts(opsGrid, {
   head: "div",
@@ -55,6 +56,18 @@ interface DataCellProps {
   before?: string
   /** Set while the cell shows a proposed value: what the sheet holds. */
   now?: string
+}
+
+const typeIcons: Record<OpsColumn["type"], Icon> = {
+  text: TextTIcon,
+  number: HashIcon,
+  currency: CurrencyDollarIcon,
+  boolean: ToggleLeftIcon,
+}
+
+function TypeIcon({ type }: { type: OpsColumn["type"] }) {
+  const Glyph = typeIcons[type]
+  return <Glyph size={14} />
 }
 
 // Memoized so one agent write rerenders one cell; the parts follow grid state themselves.
@@ -164,11 +177,12 @@ export const OpsGrid = forwardRef<OpsGridHandle, OpsGridProps>(function OpsGrid(
                 value={cellKey(HEADER, column.key)}
                 row={HEADER}
                 column={column.key}
-                className={`ops-cell font-medium text-muted ${
+                className={`ops-cell gap-1.5 font-medium text-muted ${
                   column.type === "number" || column.type === "currency" ? "justify-end" : ""
                 }`}
                 style={{ width: column.width }}
               >
+                <TypeIcon type={column.type} />
                 <span className="truncate" title={column.label}>
                   {column.label}
                 </span>

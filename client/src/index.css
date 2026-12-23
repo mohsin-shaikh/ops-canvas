@@ -43,3 +43,8 @@ body { margin: 0; background: var(--color-canvas); color: var(--color-ink); font
   /* No end colour: it fades to whatever the chip's own state uses. */
   from { background-color: color-mix(in srgb, var(--color-accent) 35%, white); }
 }
+
+@layer base {
+  /* Icons keep their size when the text beside them runs out of room. */
+  svg { flex-shrink: 0; }
+}
