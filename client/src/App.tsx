@@ -3,7 +3,6 @@ import {
   createFileInputController,
   FileInput,
   FileInputDropzone,
-  FileInputTrigger,
 } from "@ui-sdk/react/file-input"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
 import {
@@ -17,12 +16,12 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { ActionTimeline } from "./components/action-timeline/action-timeline"
-import { AgentBar, button, isAgentBarVisible } from "./components/agent-panel/agent-runner"
+import { AgentBar, button } from "./components/agent-panel/agent-runner"
 import { AutomationCanvas } from "./components/automation-canvas/automation-canvas"
 import { CommandBar, type PaletteCommand } from "./components/command-palette/command-bar"
 import { OpsGrid } from "./components/ops-grid/ops-grid"
 import { SettingsPanel } from "./components/settings-panel/settings-panel"
-import { TemplatePicker } from "./components/template-picker/template-picker"
+import { SheetMenu } from "./components/sheet-menu/sheet-menu"
 import {
   createAgentRunner,
   emptyCells,
@@ -217,7 +216,10 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   /** The retry action as of the latest render; toasts and runners hold older closures. */
   const retryNow = useRef(() => {})
   const gridRef = useRef<OpsGridHandle>(null)
-  const headerRef = useRef<HTMLElement>(null)
+  /** Wraps the header, error and agent bar; the settings panel starts below it. */
+  const topRef = useRef<HTMLDivElement>(null)
+  /** The chip that opened the settings panel, which gets its focus back on close. */
+  const panelTrigger = useRef<HTMLElement | null>(null)
   const imports = useRef(0)
   // The sheet as of the latest write, which can be ahead of the last render.
   const sheetRef = useRef(sheet)
@@ -329,20 +331,27 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // The header wraps on narrow windows, and the settings panel starts right below it.
+  // The header and bar wrap on narrow windows, and the settings panel starts right below them.
   useEffect(() => {
-    const header = headerRef.current
-    if (!header) return
+    const top = topRef.current
+    if (!top) return
     const observer = new ResizeObserver(() =>
-      document.documentElement.style.setProperty("--header-height", `${header.offsetHeight}px`)
+      document.documentElement.style.setProperty("--top-height", `${top.offsetHeight}px`)
     )
-    observer.observe(header)
+    observer.observe(top)
     return () => observer.disconnect()
   }, [])
 
   useEffect(() => {
     if (panelOpen && offlineRef.current) loadModels()
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelOpen])
+
+  // A chip that opened the panel gets its focus back when the panel closes.
+  useEffect(() => {
+    if (panelOpen) return
+    panelTrigger.current?.focus()
+    panelTrigger.current = null
   }, [panelOpen])
 
   useEffect(() => {
@@ -380,6 +389,12 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   function commitSheet(next: Sheet) {
     sheetRef.current = next
     setDocument((current) => ({ ...current, sheet: next }))
+  }
+
+  /** Opens or closes the settings panel for the chip that asked. */
+  function togglePanel(from: HTMLElement) {
+    panelTrigger.current = from
+    setPanelOpen(!panelOpen)
   }
 
   function changeSettings(update: SettingsUpdate) {
@@ -856,13 +871,6 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
         : view === "grid" || active
           ? targets.length
           : 0
-  const barVisible =
-    mode !== "fill" ||
-    flowing ||
-    hasPreview(preview) ||
-    isAgentBarVisible(job, targetCount) ||
-    pendingAgentCells.size > 0 ||
-    notice !== ""
   const canUndoCanvas = view === "automation" && canvasStack.length > 0
   const canvasUndoNext = canUndoCanvas && canvasStack.at(-1)!.seq > latestRunSeq()
   const previewUndoNext =
@@ -876,12 +884,6 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     job.status === "done" && !job.dry && tally && tally.runId === job.runId && job.runId !== lastFlowId.current
       ? tallyText(tally)
       : ""
-  // Room for the floating bar, which is taller with its review row.
-  const inset = !barVisible
-    ? ""
-    : pendingAgentCells.size || undoable || canUndoCanvas || notice || previewLabel
-      ? "pb-36"
-      : "pb-24"
   const runDisabledReason = flowing
     ? undefined
     : active
@@ -1135,140 +1137,53 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
 
   return (
     <Tabs value={view} onValueChange={(next) => next && setView(next as View)} className="flex h-full flex-col">
-      <header ref={headerRef} className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-surface px-3 py-2">
-        <h1 className="text-sm font-semibold">OpsCanvas</h1>
-        <span className="max-w-48 truncate text-muted" title={sheet.name}>
-          {sheet.name}
-        </span>
-        <TabsList aria-label="View" className="flex gap-0.5">
-          {views.map(({ value, label }) => (
-            <TabsTab
-              key={value}
-              value={value}
-              className="h-7 rounded-md px-2.5 whitespace-nowrap text-muted hover:text-ink data-selected:bg-accent-soft data-selected:font-medium data-selected:text-ink"
-            >
-              {label}
-            </TabsTab>
-          ))}
-        </TabsList>
-        <div className="ml-auto flex items-center gap-2">
-          {/* The AGPL asks anyone hosting a modified version to offer its source: point this at yours. */}
-          <a
-            href={sourceUrl}
-            target="_blank"
-            rel="noreferrer"
-            title="Source code on GitHub, licensed under AGPL-3.0"
-            className="rounded-md px-1.5 text-muted hover:text-ink hover:underline"
-          >
-            Source
-          </a>
-          <CommandBar
-            commands={commands}
-            rows={rowCommands}
-            onAsk={ask}
-            askDisabled={active || flowing}
-            className={button}
-          />
-          <TemplatePicker
+      <div ref={topRef}>
+        <header className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-surface px-3 py-2">
+          <h1 className="text-sm font-semibold">OpsCanvas</h1>
+          <SheetMenu
+            name={sheet.name}
             templates={templates}
             current={template}
-            onChoose={loadTemplate}
+            onChooseTemplate={loadTemplate}
+            onUpload={() => files.open()}
+            onExport={() => downloadCsv(sheet)}
+            sourceUrl={sourceUrl}
             className={button}
           />
-          <FileInput
-            controller={files}
-            accept=".csv"
-            value={[]}
-            onValueChange={([file]) => file && void importFile(file)}
-            onReject={([rejected]) =>
-              rejected && setImportError(`${rejected.file.name} isn't a .csv file.`)
-            }
-          >
-            <FileInputTrigger className={button}>Upload CSV</FileInputTrigger>
-            <FileInputDropzone
-              target="document"
-              className="pointer-events-none fixed inset-0 z-50 hidden items-center justify-center border-2 border-dashed border-accent bg-accent-soft/90 text-base font-medium data-dragging:flex"
-            >
-              Drop a .csv file to replace this sheet
-            </FileInputDropzone>
-          </FileInput>
-          <Button className={button} onClick={() => downloadCsv(sheet)}>
-            Export CSV
-          </Button>
-          <Button className={button} aria-expanded={panelOpen} onClick={() => setPanelOpen(!panelOpen)}>
-            Settings
-          </Button>
-        </div>
-      </header>
+          <TabsList aria-label="View" className="flex gap-0.5">
+            {views.map(({ value, label }) => (
+              <TabsTab
+                key={value}
+                value={value}
+                className="h-7 rounded-md px-2.5 whitespace-nowrap text-muted hover:text-ink data-selected:bg-accent-soft data-selected:font-medium data-selected:text-ink"
+              >
+                {label}
+              </TabsTab>
+            ))}
+          </TabsList>
+          <div className="ml-auto flex items-center gap-2">
+            <CommandBar
+              commands={commands}
+              rows={rowCommands}
+              onAsk={ask}
+              askDisabled={active || flowing}
+              className={button}
+            />
+          </div>
+        </header>
 
-      {importError && (
-        <div role="alert" className="flex items-center gap-3 border-b border-line bg-red-50 px-3 py-1.5 text-red-800">
-          <span className="flex-1">{importError}</span>
-          <Button className={button} onClick={() => setImportError("")}>
-            Dismiss error
-          </Button>
-        </div>
-      )}
+        {importError && (
+          <div role="alert" className="flex items-center gap-3 border-b border-line bg-red-50 px-3 py-1.5 text-red-800">
+            <span className="flex-1">{importError}</span>
+            <Button className={button} onClick={() => setImportError("")}>
+              Dismiss error
+            </Button>
+          </div>
+        )}
 
-      <main className="relative min-h-0 flex-1">
-        <TabsPanel value="grid" keepMounted className="h-full">
-          <div className={`h-full ${inset}`}>
-            <OpsGrid
-              key={version}
-              ref={gridRef}
-              className="h-full"
-              columns={shown.columns}
-              rows={shown.rows}
-              selection={selection}
-              onSelectionChange={setSelection}
-              pending={pendingAgentCells}
-              preview={previewNow}
-              // Apply the one change: the grid's rows can lag behind a schedule write.
-              onRowsChange={(_rows, update, source) =>
-                source === "user" ? userEdit([update]) : commitRows([update])
-              }
-            />
-          </div>
-        </TabsPanel>
-        <TabsPanel value="timeline" className="h-full">
-          <div className={`h-full ${inset}`}>
-            <ActionTimeline
-              key={version}
-              className="h-full"
-              columns={shown.columns}
-              rows={shown.rows}
-              today={today}
-              selection={timelineSelection}
-              onSelectionChange={setTimelineSelection}
-              onChange={userEdit}
-              pending={pendingAgentCells}
-              preview={previewNow}
-            />
-          </div>
-        </TabsPanel>
-        <TabsPanel value="automation" className="h-full">
-          <div className={`h-full ${inset}`}>
-            <AutomationCanvas
-              key={version}
-              className="h-full"
-              workflow={workflow}
-              columns={sheet.columns}
-              selection={canvasSelection}
-              onSelectionChange={setCanvasSelection}
-              onChange={(next) => changeWorkflow(next)}
-              run={flowRun}
-              runDisabledReason={runDisabledReason}
-              onRun={() => runFlow()}
-              onPause={flow.pause}
-              onResume={flow.resume}
-              onStop={flow.stop}
-            />
-          </div>
-        </TabsPanel>
         <AgentBar
           job={job}
           mode={mode}
-          visible={barVisible}
           targetCount={targetCount}
           selectedCount={mode === "workflow" ? canvasSelection.length : selectedBlocks}
           pendingCount={pendingAgentCells.size}
@@ -1277,7 +1192,15 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
           approved={approved}
           preview={previewLabel}
           previewUndoNext={previewUndoNext}
+          modelLabel={models.list.models.find((item) => item.id === settings.model)?.label ?? settings.model}
+          batchSize={settings.batchSize}
+          autoApprove={settings.autoApprove}
           dryRun={settings.dryRun}
+          changed={changed}
+          settingsOpen={panelOpen}
+          onOpenSettings={togglePanel}
+          onToggleAutoApprove={() => changeSettings({ autoApprove: !settingsRef.current.autoApprove })}
+          onToggleDryRun={() => changeSettings({ dryRun: !settingsRef.current.dryRun })}
           canRetry={retry !== null && job.status === "error"}
           onRetry={runRetry}
           onApply={applyPreview}
@@ -1309,6 +1232,81 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
             runner.dismiss()
           }}
         />
+      </div>
+
+      <FileInput
+        controller={files}
+        accept=".csv"
+        value={[]}
+        onValueChange={([file]) => file && void importFile(file)}
+        onReject={([rejected]) =>
+          rejected && setImportError(`${rejected.file.name} isn't a .csv file.`)
+        }
+      >
+        <FileInputDropzone
+          target="document"
+          className="pointer-events-none fixed inset-0 z-50 hidden items-center justify-center border-2 border-dashed border-accent bg-accent-soft/90 text-base font-medium data-dragging:flex"
+        >
+          Drop a .csv file to replace this sheet
+        </FileInputDropzone>
+      </FileInput>
+
+      {/* While the settings panel is open on a wide window, the sheet keeps clear of it. */}
+      <main className={`relative min-h-0 flex-1 ${panelOpen ? "min-[1100px]:pr-[360px]" : ""}`}>
+        <TabsPanel value="grid" keepMounted className="h-full">
+          <div className="h-full">
+            <OpsGrid
+              key={version}
+              ref={gridRef}
+              className="h-full"
+              columns={shown.columns}
+              rows={shown.rows}
+              selection={selection}
+              onSelectionChange={setSelection}
+              pending={pendingAgentCells}
+              preview={previewNow}
+              // Apply the one change: the grid's rows can lag behind a schedule write.
+              onRowsChange={(_rows, update, source) =>
+                source === "user" ? userEdit([update]) : commitRows([update])
+              }
+            />
+          </div>
+        </TabsPanel>
+        <TabsPanel value="timeline" className="h-full">
+          <div className="h-full">
+            <ActionTimeline
+              key={version}
+              className="h-full"
+              columns={shown.columns}
+              rows={shown.rows}
+              today={today}
+              selection={timelineSelection}
+              onSelectionChange={setTimelineSelection}
+              onChange={userEdit}
+              pending={pendingAgentCells}
+              preview={previewNow}
+            />
+          </div>
+        </TabsPanel>
+        <TabsPanel value="automation" className="h-full">
+          <div className="h-full">
+            <AutomationCanvas
+              key={version}
+              className="h-full"
+              workflow={workflow}
+              columns={sheet.columns}
+              selection={canvasSelection}
+              onSelectionChange={setCanvasSelection}
+              onChange={(next) => changeWorkflow(next)}
+              run={flowRun}
+              runDisabledReason={runDisabledReason}
+              onRun={() => runFlow()}
+              onPause={flow.pause}
+              onResume={flow.resume}
+              onStop={flow.stop}
+            />
+          </div>
+        </TabsPanel>
       </main>
 
       <SettingsPanel
@@ -1321,7 +1319,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
         offline={models.offline}
       />
 
-      {/* Bottom left, clear of the agent bar, the header menus and the zoom buttons. */}
+      {/* Bottom left at every width, clear of the sheet's zoom buttons on the right. */}
       <ToastRegion toaster={toaster} side="bottom" align="start" className="toasts">
         {() => (
           <Toast className="flex items-center gap-2 rounded-lg border border-line bg-surface py-2 pr-2 pl-3 shadow-lg">

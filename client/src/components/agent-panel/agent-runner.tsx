@@ -4,13 +4,13 @@ import { useRef, useState } from "react"
 import { isJobActive, type RunnerJob, type ViewKind } from "../../lib/agent-actions"
 import { isFlowActive } from "../../lib/flow-runner"
 import { looksLikeSettings } from "../../lib/settings"
+import type { AgentSettings } from "../../types/settings"
 import type { FlowRun } from "../../types/workflow"
 
 export interface AgentBarProps {
   job: RunnerJob
   /** Which tab's instruction is being typed. */
   mode: ViewKind
-  visible: boolean
   /** Cells to fill, blocks to schedule, or steps on the canvas. */
   targetCount: number
   /** Selected blocks or steps; 0 on the timeline means all of them. */
@@ -32,8 +32,20 @@ export interface AgentBarProps {
   preview: string
   /** Cmd+Z would discard the preview. */
   previewUndoNext: boolean
+  /** The model's name, shown on its chip. */
+  modelLabel: string
+  batchSize: number
+  autoApprove: boolean
   /** The setting is on: the next run only previews. */
   dryRun: boolean
+  /** Fields the agent has just changed; their chips light up briefly. */
+  changed: ReadonlySet<keyof AgentSettings>
+  /** Whether the settings panel is open. */
+  settingsOpen: boolean
+  /** Opens or closes the settings panel; the chip that asked gets its focus back. */
+  onOpenSettings(from: HTMLElement): void
+  onToggleAutoApprove(): void
+  onToggleDryRun(): void
   /** The failed job can be sent again. */
   canRetry: boolean
   onRetry(): void
@@ -50,10 +62,6 @@ export interface AgentBarProps {
   onResume(): void
   onStop(): void
   onDismiss(): void
-}
-
-export function isAgentBarVisible(job: RunnerJob, targetCount: number) {
-  return targetCount > 0 || job.status !== "idle"
 }
 
 const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
@@ -95,8 +103,20 @@ function announcement(job: RunnerJob, approved: string) {
 export const button =
   "inline-flex h-7 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 font-medium whitespace-nowrap hover:bg-canvas disabled:cursor-default disabled:text-muted disabled:hover:bg-surface"
 
+const runButton =
+  "inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-surface px-3 font-medium whitespace-nowrap"
+
+const primary =
+  "border-accent! bg-accent! text-white disabled:border-line! disabled:bg-canvas! disabled:text-muted"
+
+/** A setting chip: 24px, muted until it is on. */
+const chip =
+  "inline-flex h-6 items-center gap-1 rounded-md border px-2 whitespace-nowrap hover:text-ink disabled:cursor-default"
+// Kept apart from the "on" colours: with both on one element, the stylesheet's order would decide.
+const chipOff = "border-line bg-surface text-muted"
+
 export function AgentBar(props: AgentBarProps) {
-  const { job, mode, targetCount, selectedCount, pendingCount, canUndo, notice } = props
+  const { job, mode, targetCount, selectedCount, pendingCount, canUndo, notice, changed } = props
   // Each tab keeps its own text. `submitted`: unchanged since it was sent, so
   // Cmd+Z in the input undoes the run instead of the typing.
   const bar = useRef<HTMLElement>(null)
@@ -110,16 +130,56 @@ export function AgentBar(props: AgentBarProps) {
     setDrafts((current) => ({ ...current, [mode]: { text, submitted } }))
   const active = isJobActive(job)
   const flowing = isFlowActive(props.flow)
+  const flowShown = flowing && props.showFlow
+  // The canvas has its own flow controls, and a flow's fills pause and stop with it.
+  const jobShown = active && !flowing
   // An empty canvas can still be asked for its first step, and settings need no target.
   const blocked =
     active || flowing || (mode !== "workflow" && !targetCount && !looksLikeSettings(prompt.trim()))
-  const review =
-    pendingCount > 0 || canUndo || props.canUndoCanvas || notice !== "" || props.preview !== ""
+  // The strip is for what needs a decision or a word: a failure, a result, changes, a preview, an undo, a notice.
+  const finished = !active && job.status !== "idle"
+  const error = job.status === "error"
+  const strip =
+    error ||
+    finished ||
+    pendingCount > 0 ||
+    canUndo ||
+    props.canUndoCanvas ||
+    notice !== "" ||
+    props.preview !== ""
   const undoHint = (
     <kbd aria-hidden="true" className="font-sans font-normal text-muted">
       {undoShortcut}
     </kbd>
   )
+
+  const targetText =
+    mode === "fill"
+      ? targetCount
+        ? `${cells(targetCount)} selected`
+        : "Select cells to fill"
+      : mode === "workflow"
+        ? selectedCount
+          ? `${count(selectedCount, "step")} selected`
+          : count(targetCount, "step")
+        : selectedCount
+          ? `${count(selectedCount, "block")} selected`
+          : `All ${count(targetCount, "block")}`
+  // While a flow or job runs here, its progress takes the place of the count.
+  const liveText = flowShown
+    ? `Flow ${props.flow.status}, ${props.flow.done} / ${props.flow.total} steps`
+    : active
+      ? job.status === "thinking"
+        ? "Waiting for the agent…"
+        : job.total > 0
+          ? `${job.filled} / ${job.total} ${progress(job)}`
+          : ""
+      : ""
+
+  /** For a button that goes away once pressed, which would drop the focus with it. */
+  const focusPrompt = () => bar.current?.querySelector("input")?.focus()
+
+  const chipOn = (on: boolean, onClass: string) => (on ? onClass : chipOff)
 
   return (
     <>
@@ -129,123 +189,135 @@ export function AgentBar(props: AgentBarProps) {
       <div role="status" className="sr-only">
         {notice}
       </div>
-      {props.visible && (
-        <section
-          ref={bar}
-          aria-label="Agent"
-          className="absolute bottom-3 left-1/2 z-20 w-[min(720px,calc(100%-24px))] -translate-x-1/2 rounded-lg border border-line bg-surface p-2 shadow-lg"
+      <section ref={bar} aria-label="Agent" className="border-b border-line bg-surface">
+        <form
+          className="flex min-h-12 flex-wrap items-center gap-2 px-3 py-2"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (blocked || !prompt.trim()) return
+            // Settings can't be undone, so their prompt keeps native undo.
+            setDraft(prompt, !looksLikeSettings(prompt.trim()))
+            focusPrompt()
+            props.onRun(prompt.trim())
+          }}
         >
-          {/* A failure that can be retried is announced by its toast, so this text is no alert. */}
-          {job.status === "error" &&
-            (props.canRetry ? (
-              <div className="mb-2 flex items-center gap-3 px-1">
-                <p className="min-w-0 flex-1 text-red-700">{job.error}</p>
-                <Button
-                  className={button}
-                  onClick={() => {
-                    // The button goes away with the failed job; the prompt takes its focus.
-                    bar.current?.querySelector("input")?.focus()
-                    props.onRetry()
-                  }}
-                >
-                  Retry
-                </Button>
-              </div>
-            ) : (
-              <p role={job.retryable ? undefined : "alert"} className="mb-2 px-1 text-red-700">
-                {job.error}
-              </p>
-            ))}
-          <form
-            className="flex items-center gap-2"
-            onSubmit={(event) => {
-              event.preventDefault()
-              if (blocked || !prompt.trim()) return
-              // Settings can't be undone, so their prompt keeps native undo.
-              setDraft(prompt, !looksLikeSettings(prompt.trim()))
-              props.onRun(prompt.trim())
-            }}
-          >
-            <Input
-              aria-label="Instruction for the agent"
-              placeholder={placeholders[mode]}
-              value={prompt}
-              onValueChange={(next) => setDraft(next, false)}
-              data-undo-run={submitted ? "" : undefined}
-              className="h-7 min-w-0 flex-1 rounded-md border border-line px-2 placeholder:text-muted"
-            />
-            <Button
-              type="submit"
-              disabled={blocked || !prompt.trim()}
-              className={`${button} border-accent! bg-accent! text-white disabled:border-line! disabled:bg-canvas! disabled:text-muted`}
-            >
-              Run
-            </Button>
-          </form>
-          <div className="mt-1.5 flex min-h-7 items-center gap-2 px-1 text-muted">
-            <span>
-              {mode === "fill"
-                ? `${cells(targetCount)} selected`
-                : mode === "workflow"
-                  ? selectedCount
-                    ? `${count(selectedCount, "step")} selected`
-                    : count(targetCount, "step")
-                  : selectedCount
-                  ? `${count(selectedCount, "block")} selected`
-                  : `All ${count(targetCount, "block")}`}
-            </span>
-            {props.dryRun && (
-              <span className="rounded border border-dashed border-[#8a5a00] bg-agent px-1.5 text-ink">
-                Dry run
-              </span>
-            )}
-            <span className="flex-1" />
-            {job.status === "thinking" && <span>Waiting for the agent…</span>}
-            {job.status !== "idle" && job.status !== "thinking" && job.total > 0 && (
-              <span className="tabular-nums text-ink">
-                {job.filled} / {job.total} {progress(job)}
-              </span>
-            )}
-            {job.note && <span className="text-ink">{job.note}</span>}
-            {props.approved && <span className="text-ink">{props.approved}</span>}
-            {job.missing > 0 && <span>{job.missing} got no value</span>}
-            {job.skipped > 0 && <span>{job.skipped} skipped (edited by you)</span>}
-            {flowing ? (
-              props.showFlow && (
-                <>
-                  <span className="text-ink tabular-nums">
-                    Flow {props.flow.status}, {props.flow.done} / {props.flow.total} steps
-                  </span>
-                  <Button
-                    className={button}
-                    onClick={props.flow.status === "paused" ? props.onResumeFlow : props.onPauseFlow}
-                  >
-                    {props.flow.status === "paused" ? "Resume" : "Pause"}
-                  </Button>
-                  <Button className={button} onClick={props.onStopFlow}>
-                    Stop
-                  </Button>
-                </>
-              )
-            ) : active ? (
+          <span className="shrink-0 whitespace-nowrap text-muted tabular-nums">{liveText || targetText}</span>
+          <Input
+            aria-label="Instruction for the agent"
+            placeholder={placeholders[mode]}
+            value={prompt}
+            onValueChange={(next) => setDraft(next, false)}
+            data-undo-run={submitted ? "" : undefined}
+            className="h-8 min-w-64 flex-1 rounded-md border border-line px-2 placeholder:text-muted"
+          />
+          {flowShown || jobShown ? (
+            flowShown ? (
               <>
-                <Button className={button} onClick={job.status === "paused" ? props.onResume : props.onPause}>
-                  {job.status === "paused" ? "Resume" : "Pause"}
+                <Button
+                  type="button"
+                  className={button}
+                  onClick={props.flow.status === "paused" ? props.onResumeFlow : props.onPauseFlow}
+                >
+                  {props.flow.status === "paused" ? "Resume" : "Pause"}
                 </Button>
-                <Button className={button} onClick={props.onStop}>
+                <Button type="button" className={button} onClick={() => {
+                  focusPrompt()
+                  props.onStopFlow()
+                }}>
                   Stop
                 </Button>
               </>
             ) : (
-              job.status !== "idle" && (
-                <Button className={button} onClick={props.onDismiss}>
-                  Dismiss
+              <>
+                <Button type="button" className={button} onClick={job.status === "paused" ? props.onResume : props.onPause}>
+                  {job.status === "paused" ? "Resume" : "Pause"}
                 </Button>
-              )
-            )}
-          </div>
-          {review && (
-            <div className="mt-1.5 flex min-h-7 items-center gap-2 border-t border-line px-1 pt-1.5">
+                <Button type="button" className={button} onClick={() => {
+                  focusPrompt()
+                  props.onStop()
+                }}>
+                  Stop
+                </Button>
+              </>
+            )
+          ) : (
+            <>
+              <Button
+                type="button"
+                aria-expanded={props.settingsOpen}
+                aria-label={`Model: ${props.modelLabel}, open settings`}
+                data-changed={changed.has("model") ? "" : undefined}
+                className={`${chip} ${chipOff} agent-chip`}
+                onClick={(event) => props.onOpenSettings(event.currentTarget)}
+              >
+                {props.modelLabel}
+              </Button>
+              <Button
+                type="button"
+                aria-expanded={props.settingsOpen}
+                aria-label={`Rows per batch: ${props.batchSize}, open settings`}
+                data-changed={changed.has("batchSize") ? "" : undefined}
+                className={`${chip} ${chipOff} agent-chip`}
+                onClick={(event) => props.onOpenSettings(event.currentTarget)}
+              >
+                {count(props.batchSize, "row")}
+              </Button>
+              <Button
+                type="button"
+                aria-pressed={props.autoApprove}
+                aria-label="Auto-approve low-risk changes"
+                data-changed={changed.has("autoApprove") ? "" : undefined}
+                className={`${chip} agent-chip ${chipOn(props.autoApprove, "border-accent bg-accent-soft text-ink")}`}
+                onClick={props.onToggleAutoApprove}
+              >
+                {`Auto-approve ${props.autoApprove ? "on" : "off"}`}
+              </Button>
+              <Button
+                type="button"
+                aria-pressed={props.dryRun}
+                aria-label="Dry run"
+                data-changed={changed.has("dryRun") ? "" : undefined}
+                className={`${chip} agent-chip ${chipOn(props.dryRun, "border-dashed border-[#8a5a00] bg-agent text-ink")}`}
+                onClick={props.onToggleDryRun}
+              >
+                {`Dry run ${props.dryRun ? "on" : "off"}`}
+              </Button>
+              <Button
+                type="submit"
+                disabled={blocked || !prompt.trim()}
+                className={`${runButton} ${primary}`}
+              >
+                Run
+              </Button>
+            </>
+          )}
+        </form>
+
+        {strip && (
+          <div
+            className={`flex min-h-10 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-line px-3 py-1.5 ${
+              error ? "bg-red-50" : props.preview ? "bg-agent" : pendingCount > 0 ? "bg-[#f2eeff]" : "bg-surface"
+            }`}
+          >
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+              {error &&
+                (props.canRetry ? (
+                  <p className="min-w-0 text-red-700">{job.error}</p>
+                ) : (
+                  // A failure that can be retried is announced by its toast, so this text is no alert.
+                  <p role={job.retryable ? undefined : "alert"} className="min-w-0 text-red-700">
+                    {job.error}
+                  </p>
+                ))}
+              {finished && job.status !== "thinking" && job.total > 0 && (
+                <span className="tabular-nums text-ink">
+                  {job.filled} / {job.total} {progress(job)}
+                </span>
+              )}
+              {finished && job.note && <span className="text-ink">{job.note}</span>}
+              {finished && props.approved && <span className="text-ink">{props.approved}</span>}
+              {finished && job.missing > 0 && <span>{job.missing} got no value</span>}
+              {finished && job.skipped > 0 && <span>{job.skipped} skipped (edited by you)</span>}
               {pendingCount > 0 && (
                 <span className="font-medium tabular-nums">{count(pendingCount, "change")} to review</span>
               )}
@@ -254,13 +326,41 @@ export function AgentBar(props: AgentBarProps) {
               <span aria-hidden="true" className="text-muted">
                 {notice}
               </span>
-              <span className="flex-1" />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {error && props.canRetry && (
+                <Button
+                  type="button"
+                  className={button}
+                  onClick={() => {
+                    focusPrompt()
+                    props.onRetry()
+                  }}
+                >
+                  Retry
+                </Button>
+              )}
+              {finished && (
+                <Button
+                  type="button"
+                  className={button}
+                  onClick={props.onDismiss}
+                >
+                  Dismiss
+                </Button>
+              )}
               {props.preview && (
                 <>
-                  <Button className={button} disabled={active || flowing} onClick={props.onApply}>
+                  <Button
+                    type="button"
+                    className={`${button} ${primary}`}
+                    disabled={active || flowing}
+                    onClick={props.onApply}
+                  >
                     Apply
                   </Button>
                   <Button
+                    type="button"
                     className={button}
                     aria-keyshortcuts={props.previewUndoNext ? "Meta+Z Control+Z" : undefined}
                     onClick={props.onDiscard}
@@ -270,13 +370,9 @@ export function AgentBar(props: AgentBarProps) {
                   </Button>
                 </>
               )}
-              {pendingCount > 0 && (
-                <Button className={button} onClick={props.onApproveAll}>
-                  Approve all
-                </Button>
-              )}
               {props.canUndoCanvas && (
                 <Button
+                  type="button"
                   className={button}
                   aria-keyshortcuts={props.canvasUndoNext ? "Meta+Z Control+Z" : undefined}
                   onClick={props.onUndoCanvas}
@@ -287,6 +383,7 @@ export function AgentBar(props: AgentBarProps) {
               )}
               {canUndo && (
                 <Button
+                  type="button"
                   className={button}
                   aria-keyshortcuts={
                     props.canvasUndoNext || props.previewUndoNext ? undefined : "Meta+Z Control+Z"
@@ -297,10 +394,19 @@ export function AgentBar(props: AgentBarProps) {
                   {!props.canvasUndoNext && !props.previewUndoNext && undoHint}
                 </Button>
               )}
+              {pendingCount > 0 && (
+                <Button
+                  type="button"
+                  className={props.preview ? button : `${button} ${primary}`}
+                  onClick={props.onApproveAll}
+                >
+                  Approve all
+                </Button>
+              )}
             </div>
-          )}
-        </section>
-      )}
+          </div>
+        )}
+      </section>
     </>
   )
 }

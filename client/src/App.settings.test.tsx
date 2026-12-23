@@ -200,8 +200,10 @@ describe("settings", () => {
     await waitFor(() => expect(document.activeElement?.getAttribute("role")).toBe("combobox"))
     await user.keyboard("turn on auto-approve{Enter}")
     await found("auto-approve: on")
-    // The bar now shows with no cells selected.
-    expect(screen.getByText("0 cells selected")).toBeTruthy()
+    // The bar now shows with no cells selected, and its chip lights up for the change.
+    expect(screen.getByText("Select cells to fill")).toBeTruthy()
+    expect(button("Auto-approve low-risk changes").getAttribute("aria-pressed")).toBe("true")
+    expect(button("Auto-approve low-risk changes").hasAttribute("data-changed")).toBe(true)
     await user.type(prompt(), "triage")
     expect(button("Run").hasAttribute("disabled")).toBe(true)
     await user.clear(prompt())
@@ -219,7 +221,7 @@ describe("settings", () => {
     const user = app()
     // StrictMode asks twice.
     await waitFor(() => expect(request.of("/api/models")).toHaveLength(2))
-    await user.click(button("Settings"))
+    await user.click(button(/^Model: /))
     await waitFor(() => expect(request.of("/api/models")).toHaveLength(3))
     expect(JSON.parse(localStorage.getItem("opscanvas.settings")!).model).toBe("gpt-9-local")
   })
@@ -271,7 +273,8 @@ describe("dry run", () => {
     const user = await previewed()
     expect(text("preview")).toBe('["row-1:category","row-2:category"]')
     expect(text("pending")).toBe("[]")
-    expect(screen.getByText("Dry run")).toBeTruthy()
+    expect(button("Dry run").getAttribute("aria-pressed")).toBe("true")
+    expect(button("Dry run").textContent).toBe("Dry run on")
     expect(screen.getByText("2 / 2 cells previewed")).toBeTruthy()
     expect(query(/^Undo last run/)).toBeNull()
     await user.click(button("Apply"))
@@ -452,3 +455,54 @@ describe("errors and retry", () => {
     expect(request.of("/api/agent-fill")[0]!.url).toBe("https://api.example.com/api/agent-fill")
   })
 })
+
+describe("setting chips", () => {
+  it("toggle auto-approve and dry run, and show their state", async () => {
+    stub()
+    const user = app()
+    expect(button("Auto-approve low-risk changes").getAttribute("aria-pressed")).toBe("false")
+    expect(button("Auto-approve low-risk changes").textContent).toBe("Auto-approve off")
+    await user.click(button("Auto-approve low-risk changes"))
+    expect(button("Auto-approve low-risk changes").getAttribute("aria-pressed")).toBe("true")
+    expect(button("Auto-approve low-risk changes").textContent).toBe("Auto-approve on")
+    expect(JSON.parse(localStorage.getItem("opscanvas.settings")!)).toMatchObject({ autoApprove: true })
+    await user.click(button("Dry run"))
+    expect(button("Dry run").textContent).toBe("Dry run on")
+    expect(JSON.parse(localStorage.getItem("opscanvas.settings")!)).toMatchObject({ dryRun: true })
+    await user.click(button("Dry run"))
+    expect(button("Dry run").getAttribute("aria-pressed")).toBe("false")
+  })
+
+  it("show the saved model and batch size, and the model chip opens the panel", async () => {
+    stored({ model: "claude-haiku-5-5", batchSize: 20 })
+    stub()
+    const user = app()
+    const model = button("Model: Claude Haiku 5.5, open settings")
+    expect(model.textContent).toBe("Claude Haiku 5.5")
+    expect(button("Rows per batch: 20, open settings").textContent).toBe("20 rows")
+    expect(model.getAttribute("aria-expanded")).toBe("false")
+    await user.click(model)
+    expect(button("Model: Claude Haiku 5.5, open settings").getAttribute("aria-expanded")).toBe("true")
+    expect(screen.getByText("Agent settings")).toBeTruthy()
+    // Closing the panel puts focus back on the chip that opened it.
+    await user.click(button("Close"))
+    await waitFor(() =>
+      expect(document.activeElement).toBe(button("Model: Claude Haiku 5.5, open settings"))
+    )
+    expect(button("Model: Claude Haiku 5.5, open settings").getAttribute("aria-expanded")).toBe("false")
+  })
+
+  it("keep the strip out of sight until a run has something to show", async () => {
+    stub()
+    const user = app()
+    expect(query("Approve all")).toBeNull()
+    expect(query("Dismiss")).toBeNull()
+    await send(user)
+    await found("2 / 2 cells filled")
+    expect(button("Approve all")).toBeTruthy()
+    expect(button("Dismiss")).toBeTruthy()
+    await user.click(button("Dismiss"))
+    expect(query("Dismiss")).toBeNull()
+  })
+})
+

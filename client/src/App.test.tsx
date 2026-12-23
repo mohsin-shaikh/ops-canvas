@@ -120,9 +120,12 @@ const eventStream = (updates: object[]) =>
     { headers: { "content-type": "text/event-stream" } }
   )
 
-it("links to its source code", () => {
+it("links to its source code from the sheet menu", async () => {
+  const user = userEvent.setup()
   app()
-  expect(screen.getByRole("link", { name: "Source" }).getAttribute("href")).toMatch(/^https:\/\/github\.com\//)
+  await user.click(button(/^Sheet: /))
+  const link = screen.getByText("Source code (AGPL-3.0)").closest("a")
+  expect(link?.getAttribute("href")).toMatch(/^https:\/\/github\.com\//)
 })
 
 it("runs an instruction from the palette on all empty cells", async () => {
@@ -357,25 +360,12 @@ it("leaves a paste alone in a text field, off the grid tab, and when it isn't a 
   expect(text("grid")).toBe(before)
 })
 
-it("loads a template from the keyboard, keeps the tab, and undoes it with its flow", async () => {
+it("loads a template from the sheet menu, keeps the tab, and undoes it with its flow", async () => {
   const user = userEvent.setup()
   app()
   await user.click(screen.getByRole("tab", { name: "Automation Canvas" }))
-  const trigger = button(/^Load Template/)
-  trigger.focus()
-  await user.keyboard("{Enter}")
-  const options = await screen.findAllByRole("option", { name: /rows/ })
-  await waitFor(() => expect(document.activeElement).toBe(options[0]))
-  await user.keyboard("{End}")
-  expect(document.activeElement).toBe(options[2])
-  await user.keyboard("{Home}{ArrowDown}")
-  expect(document.activeElement).toBe(options[1])
-  await user.keyboard("{Escape}")
-  await waitFor(() => expect(document.activeElement).toBe(trigger))
-
-  await user.keyboard("{Enter}")
-  await waitFor(() => expect(document.activeElement?.getAttribute("role")).toBe("option"))
-  await user.keyboard("cust{Enter}")
+  await user.click(button(/^Sheet: /))
+  await user.click(await screen.findByRole("menuitemradio", { name: /Customer Feedback Triage/ }))
   expect((await screen.findAllByText("Loaded Customer Feedback Triage")).length).toBeGreaterThan(0)
   expect(screen.getByTitle("Customer Feedback Triage")).toBeTruthy()
   expect(screen.getByRole("tab", { name: "Automation Canvas" }).getAttribute("aria-selected")).toBe("true")
@@ -383,6 +373,40 @@ it("loads a template from the keyboard, keeps the tab, and undoes it with its fl
   await user.click(button("Undo"))
   expect(screen.getByTitle("Overdue invoices")).toBeTruthy()
   expect(screen.queryAllByRole("option", { name: /Skip Free Plan/ })).toHaveLength(0)
+})
+
+it("exports and uploads through the sheet menu", async () => {
+  const createObjectURL = vi.fn(() => "blob:sheet")
+  Object.defineProperty(URL, "createObjectURL", { value: createObjectURL, configurable: true })
+  Object.defineProperty(URL, "revokeObjectURL", { value: vi.fn(), configurable: true })
+  const clicked = vi.spyOn(HTMLInputElement.prototype, "click")
+  const user = userEvent.setup()
+  app()
+  await user.click(button(/^Sheet: /))
+  await user.click(await screen.findByRole("menuitem", { name: /Export CSV/ }))
+  expect(createObjectURL).toHaveBeenCalledTimes(1)
+  await user.click(button(/^Sheet: /))
+  await user.click(await screen.findByRole("menuitem", { name: /Upload CSV/ }))
+  expect(clicked.mock.contexts.some((el) => (el as HTMLInputElement).type === "file")).toBe(true)
+  clicked.mockRestore()
+})
+
+it("keeps the agent bar on every tab, and shows the strip only when it has something to say", async () => {
+  stubFill()
+  const user = await fill()
+  for (const tab of ["Smart Grid", "Action Timeline", "Automation Canvas"]) {
+    await user.click(screen.getByRole("tab", { name: tab }))
+    expect(screen.getByRole("region", { name: "Agent" })).toBeTruthy()
+  }
+  await user.click(screen.getByRole("tab", { name: "Smart Grid" }))
+  await user.click(button("Approve all"))
+  // Nothing waits for review now, but the run can still be undone, so the strip stays.
+  expect(screen.queryByRole("button", { name: "Approve all" })).toBeNull()
+  expect(button(/^Undo last run/)).toBeTruthy()
+  await user.click(button(/^Undo last run/))
+  expect(screen.queryByRole("button", { name: /^Undo last run/ })).toBeNull()
+  expect(screen.queryByRole("button", { name: "Dismiss" })).toBeNull()
+  expect(screen.getByRole("region", { name: "Agent" })).toBeTruthy()
 })
 
 /** Answers a fill by giving every target a value, and a workflow prompt with one new step. */
@@ -470,7 +494,9 @@ it("holds prompts and pasting while a flow runs, and can stop it from the grid",
   await user.click(button("Run Flow"))
   await waitFor(() => expect(signal).toBeTruthy())
   await user.type(prompt(), "more")
+  // The canvas has the flow's controls, so the bar must not repeat them.
   expect(button("Run").hasAttribute("disabled")).toBe(true)
+  expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1)
   await user.click(screen.getByRole("tab", { name: "Smart Grid" }))
   expect(screen.getByText("Flow running, 2 / 4 steps")).toBeTruthy()
   expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1)

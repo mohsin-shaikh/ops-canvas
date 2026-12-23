@@ -23,7 +23,7 @@ npm run build       # client build goes to client/dist
 
 ## Agent settings
 
-Open **Settings** in the header, or type a command in the agent bar or Cmd+K (Ctrl+K), such as "Switch to Gemini, set batch size to 20, and turn on auto-approve".
+The chips beside the agent prompt show the model, rows per batch, auto-approve and dry run. Click the model or rows chip to open the settings panel, or toggle auto-approve and dry run right there. **Agent settings** is also in Cmd+K (Ctrl+K), and the prompt takes commands such as "Switch to Gemini, set batch size to 20, and turn on auto-approve".
 
 | Setting | What it does |
 | --- | --- |
