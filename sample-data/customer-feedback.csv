@@ -1,0 +1,7 @@
+id,Customer,Feedback,Plan,Feeling,Priority,Next Step
+FB-1,Acme,"Checkout keeps timing out on my phone.",Pro, , , 
+FB-2,Globex,"Love the new dashboard, it's so much faster.",Team, , , 
+FB-3,Initech,"We can't roll this out until you support SSO.",Enterprise, , , 
+FB-4,Umbrella,"The pricing page is confusing for teams.",Pro, , , 
+FB-5,Hooli,"Exports are great, but the dates in the CSV are wrong.",Team, , , 
+FB-6,Stark,"Support answered in minutes. Thank you!",Starter, , ,

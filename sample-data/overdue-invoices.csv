@@ -1,0 +1,9 @@
+id,Customer,Invoice Amount,Days Overdue,Scheduled Date,Duration Hours,Notes,Category,Follow-Up Action
+INV-101,Acme Logistics,12400,45,2026-12-23,1,"Client says AP person is out until Friday; asked for PDF resend.", , 
+INV-102,Midwest HVAC Supply,850,12,2026-12-24,0.5,"Small balance left over from partial check payment.", , 
+INV-103,Beacon Health Clinic,6800,62,2026-12-23,2,"Disputing $400 overtime surcharge; otherwise ready to pay.", , 
+INV-104,Summit Roofing LLC,19500,34,2026-12-25,1.5,"Net-30 expired; CFO requested split payment over 2 weeks.", , 
+INV-105,Harbor Freight Brokers,3200,5,2026-12-26,0.5,"First reminder not yet sent; standard recurring invoice.", , 
+INV-106,Vanguard Manufacturing,9100,90,2026-12-23,2,"No response to last 3 emails; may need collections warning.", , 
+INV-107,BlueSky Dental,1450,18,2026-12-24,0.5,"Credit card on file expired last month.", , 
+INV-108,Apex Construction,24000,51,2026-12-23,2,"Waiting on final site inspection sign-off before releasing check.", ,
