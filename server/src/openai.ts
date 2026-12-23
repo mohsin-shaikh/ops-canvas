@@ -61,7 +61,7 @@ function buildUserMessage(req: AgentFillRequest, batch: OpsRow[], columnKeys: st
 }
 
 /** Logs enough to debug on the server. Never logs error messages from the provider, since they can echo the key. */
-function logProviderError(err: unknown): void {
+export function logProviderError(err: unknown): void {
   if (err instanceof APIError) {
     console.error(`[openai] request failed: status=${err.status ?? "none"} type=${err.type ?? "none"} code=${err.code ?? "none"}`)
   } else if (err instanceof Error) {
@@ -108,12 +108,17 @@ function toUpdate(
   return { rowId, columnKey, value }
 }
 
-export function createOpenAIGenerate(options: OpenAIGenerateOptions): Generate {
-  const client = new OpenAI({
+/** The one SDK client construction shared by every OpenAI-backed generator. */
+export function createOpenAIClient(options: Pick<OpenAIGenerateOptions, "apiKey" | "baseURL" | "maxRetries">): OpenAI {
+  return new OpenAI({
     apiKey: options.apiKey,
     baseURL: options.baseURL,
     maxRetries: options.maxRetries,
   })
+}
+
+export function createOpenAIGenerate(options: OpenAIGenerateOptions): Generate {
+  const client = createOpenAIClient(options)
 
   return async function* generate(req, signal) {
     const targetRowIds = new Set(req.targetRowIds)

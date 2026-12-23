@@ -7,6 +7,7 @@ import {
 } from "@ui-sdk/react/file-input"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs"
 import { useEffect, useRef, useState } from "react"
+import { ActionTimeline } from "./components/action-timeline/action-timeline"
 import { AgentBar, button, isAgentBarVisible } from "./components/agent-panel/agent-runner"
 import { CommandBar, type PaletteCommand } from "./components/command-palette/command-bar"
 import { OpsGrid } from "./components/ops-grid/ops-grid"
@@ -18,8 +19,20 @@ import {
   selectionTargets,
 } from "./lib/agent-actions"
 import { downloadCsv, parseCsv } from "./lib/csv"
+import {
+  approveAll,
+  canUndo,
+  emptyHistory,
+  lastRunId,
+  noteUserEdit,
+  pending as pendingChanges,
+  record,
+  undoLast,
+  type HistoryState,
+} from "./lib/history"
 import { sampleSheet } from "./lib/sample-data"
-import type { CellRef, GridSelection, OpsGridHandle } from "./types/workspace"
+import { applyUpdates, localToday, readValue } from "./lib/schedule"
+import type { CellRef, CellUpdate, GridSelection, OpsGridHandle } from "./types/workspace"
 
 type View = "grid" | "timeline" | "automation"
 
@@ -37,30 +50,147 @@ export function App() {
   const [view, setView] = useState<View>("grid")
   const [job, setJob] = useState(idleJob)
   const [importError, setImportError] = useState("")
+  const [history, setHistory] = useState(emptyHistory)
+  const [timelineSelection, setTimelineSelection] = useState<string[]>([])
+  const [today, setToday] = useState(localToday)
+  const [notice, setNotice] = useState("")
   const gridRef = useRef<OpsGridHandle>(null)
   const imports = useRef(0)
   // Rows as of the latest write, which can be ahead of the last render.
   const rowsRef = useRef(sheet.rows)
+  // Like rowsRef: current within a tick, ahead of the last render.
+  const historyRef = useRef(history)
   const [files] = useState(createFileInputController)
   const [runner] = useState(() =>
     createAgentRunner({
       getGrid: () => gridRef.current,
       getRows: () => rowsRef.current,
+      applySchedule: (update) => commitRows([update]),
+      onApply: (change) => commitHistory(record(historyRef.current, change)),
       onChange: setJob,
     })
   )
   useEffect(() => () => runner.stop(), [runner])
 
+  useEffect(() => {
+    const refresh = () => setToday(localToday())
+    window.addEventListener("focus", refresh)
+    return () => window.removeEventListener("focus", refresh)
+  }, [])
+
+  useEffect(() => {
+    if (!notice) return
+    const timer = setTimeout(() => setNotice(""), 4000)
+    return () => clearTimeout(timer)
+  }, [notice])
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key.toLowerCase() !== "z" || !(event.metaKey || event.ctrlKey)) return
+      if (event.shiftKey || event.altKey || event.defaultPrevented) return
+      // Text fields keep native undo, except a prompt still as it was submitted.
+      const field = (event.target as Element).closest?.(
+        'input:not([type="checkbox"], [type="radio"]), textarea, select, [contenteditable]:not([contenteditable="false"])'
+      )
+      if (field && !field.hasAttribute("data-undo-run")) return
+      if (undo()) event.preventDefault()
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+    // undo only touches refs, setters and the runner, so the first one stays good.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Writers go through refs, so callbacks held by the runner or a listener never see old state.
+  function commitRows(updates: CellUpdate[]) {
+    const rows = applyUpdates(rowsRef.current, updates)
+    if (rows === rowsRef.current) return
+    rowsRef.current = rows
+    setDocument((current) => ({ ...current, sheet: { ...current.sheet, rows } }))
+  }
+
+  function commitHistory(next: HistoryState) {
+    historyRef.current = next
+    setHistory(next)
+  }
+
+  /** A manual edit from the grid or the timeline. */
+  function userEdit(updates: CellUpdate[]) {
+    const byId = new Map(rowsRef.current.map((row) => [row.id, row]))
+    const changed = updates.filter((update) => {
+      const row = byId.get(update.rowId)
+      return row && readValue(row, update.columnKey) !== update.value
+    })
+    let next = historyRef.current
+    for (const update of changed) {
+      runner.noteUserEdit(update)
+      next = noteUserEdit(next, update.rowId, update.columnKey)
+    }
+    commitHistory(next)
+    commitRows(changed)
+  }
+
+  function approve() {
+    const size = pendingChanges(historyRef.current).size
+    if (!size) return
+    commitHistory(approveAll(historyRef.current))
+    setNotice(`Approved ${size} ${size === 1 ? "change" : "changes"}`)
+  }
+
+  /** Returns false when there was nothing to do. */
+  function undo() {
+    const running = runner.runId()
+    if (running === null && !canUndo(historyRef.current)) return false
+    runner.stop()
+    // A job that hasn't written yet is only stopped; earlier runs stay.
+    if (running !== null && lastRunId(historyRef.current) !== running) {
+      runner.dismiss()
+      setNotice("Stopped the agent. Nothing to undo")
+      return true
+    }
+    const byId = new Map(rowsRef.current.map((row) => [row.id, row]))
+    const { state, updates } = undoLast(historyRef.current, (rowId, columnKey) => {
+      const row = byId.get(rowId)
+      return row && readValue(row, columnKey)
+    })
+    commitHistory(state)
+    if (!updates.length && running === null) return false
+    commitRows(updates)
+    runner.dismiss()
+    setNotice(`Undid ${updates.length} ${updates.length === 1 ? "change" : "changes"}`)
+    return true
+  }
+
   const targets = selectionTargets(sheet, selection)
   const active = isJobActive(job)
+  const pendingAgentCells = pendingChanges(history)
+  const undoable = canUndo(history)
+  const selectedBlocks = timelineSelection.length
+  const mode = view === "timeline" ? "timeline" : "fill"
+  const targetCount =
+    mode === "timeline"
+      ? selectedBlocks || sheet.rows.length
+      : view === "grid" || active
+        ? targets.length
+        : 0
+  const barVisible =
+    mode === "timeline" ||
+    isAgentBarVisible(job, targetCount) ||
+    pendingAgentCells.size > 0 ||
+    notice !== ""
+  // Room for the floating bar, which is taller with its review row.
+  const inset = !barVisible ? "" : pendingAgentCells.size || undoable || notice ? "pb-36" : "pb-24"
 
   async function importFile(file: File) {
     const request = ++imports.current
     try {
       const next = parseCsv(await file.text(), file.name)
       if (request !== imports.current) return
-      runner.reset()
+      runner.dismiss()
+      commitHistory(emptyHistory)
       setSelection(noSelection)
+      setTimelineSelection([])
+      setNotice("")
       setImportError("")
       rowsRef.current = next.rows
       setDocument((current) => ({ sheet: next, version: current.version + 1 }))
@@ -81,7 +211,19 @@ export function App() {
     runner.start({ prompt, rows: rowsRef.current, columns: sheet.columns, targets: cells })
   }
 
+  function runTimeline(prompt: string) {
+    const rows = rowsRef.current
+    runner.startTimeline({
+      prompt,
+      rows,
+      columns: sheet.columns,
+      today,
+      targetRowIds: timelineSelection.length ? timelineSelection : rows.map((row) => row.id),
+    })
+  }
+
   function ask(prompt: string) {
+    if (view === "timeline") return runTimeline(prompt)
     if (targets.length) {
       setView("grid")
       return run(prompt, targets)
@@ -109,7 +251,17 @@ export function App() {
       label: "Select all empty cells",
       run: () => inGrid((grid) => grid.select(emptyCells(sheet))),
     },
-    { id: "clear", label: "Clear selection", run: () => gridRef.current?.clearSelection() },
+    {
+      id: "clear",
+      label: "Clear selection",
+      run: () => (view === "timeline" ? setTimelineSelection([]) : gridRef.current?.clearSelection()),
+    },
+    ...(pendingAgentCells.size
+      ? [{ id: "approve", label: "Approve all changes", keywords: "accept review", run: approve }]
+      : []),
+    ...(undoable || active
+      ? [{ id: "undo", label: "Undo last run", keywords: "revert agent", run: () => void undo() }]
+      : []),
     ...(active
       ? [
           job.status === "paused"
@@ -188,7 +340,7 @@ export function App() {
 
       <main className="relative min-h-0 flex-1">
         <TabsPanel value="grid" keepMounted className="h-full">
-          <div className={`h-full ${isAgentBarVisible(job, targets.length) ? "pb-24" : ""}`}>
+          <div className={`h-full ${inset}`}>
             <OpsGrid
               key={version}
               ref={gridRef}
@@ -197,20 +349,28 @@ export function App() {
               rows={sheet.rows}
               selection={selection}
               onSelectionChange={setSelection}
-              onRowsChange={(rows, update, source) => {
-                rowsRef.current = rows
-                if (source === "user") runner.noteUserEdit(update)
-                setDocument((current) => ({ ...current, sheet: { ...current.sheet, rows } }))
-              }}
+              pending={pendingAgentCells}
+              // Apply the one change: the grid's rows can lag behind a schedule write.
+              onRowsChange={(_rows, update, source) =>
+                source === "user" ? userEdit([update]) : commitRows([update])
+              }
             />
           </div>
         </TabsPanel>
-        {/* Planned: createViewport (pan and zoom time), createResize (durations), createReorder (sequence). */}
-        <TabsPanel value="timeline" className="p-6">
-          <h2 className="text-sm font-semibold">Action Timeline is not built yet</h2>
-          <p className="mt-1 max-w-prose text-muted">
-            It will show follow-up actions on a time axis that you can pan, resize and reorder.
-          </p>
+        <TabsPanel value="timeline" className="h-full">
+          <div className={`h-full ${inset}`}>
+            <ActionTimeline
+              key={version}
+              className="h-full"
+              columns={sheet.columns}
+              rows={sheet.rows}
+              today={today}
+              selection={timelineSelection}
+              onSelectionChange={setTimelineSelection}
+              onChange={userEdit}
+              pending={pendingAgentCells}
+            />
+          </div>
         </TabsPanel>
         {/* Planned: workflow nodes and the connections between them. */}
         <TabsPanel value="automation" className="p-6">
@@ -221,8 +381,16 @@ export function App() {
         </TabsPanel>
         <AgentBar
           job={job}
-          targetCount={view === "grid" || active ? targets.length : 0}
-          onRun={(prompt) => run(prompt, targets)}
+          mode={mode}
+          visible={barVisible}
+          targetCount={targetCount}
+          selectedCount={selectedBlocks}
+          pendingCount={pendingAgentCells.size}
+          canUndo={undoable}
+          notice={notice}
+          onApproveAll={approve}
+          onUndo={() => void undo()}
+          onRun={(prompt) => (mode === "timeline" ? runTimeline(prompt) : run(prompt, targets))}
           onPause={runner.pause}
           onResume={runner.resume}
           onStop={runner.stop}

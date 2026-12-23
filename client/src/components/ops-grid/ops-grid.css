@@ -28,6 +28,12 @@
   z-index: 1;
 }
 .ops-cell[data-selected] { background-color: var(--color-accent-soft); }
+/* Agent change awaiting review: indigo bar and tint, kept apart from the selection blue. */
+.ops-cell[data-pending] {
+  background-color: #f2eeff;
+  box-shadow: inset 3px 0 0 #5b3fc4;
+}
+.ops-cell[data-pending][data-selected] { background-color: #e0d9fb; }
 .ops-cell:focus-visible, .ops-cell:focus {
   outline: 2px solid var(--color-ink);
   outline-offset: -2px;

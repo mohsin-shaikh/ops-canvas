@@ -310,3 +310,128 @@ describe("large files", () => {
     expect(sheet.rows).toHaveLength(200_000)
   })
 })
+
+describe("schedule columns: export", () => {
+  it("appends Scheduled Date and Duration (hours) only when a row has a schedule", () => {
+    const sheet: Sheet = {
+      name: "t",
+      columns: [{ key: "customer", label: "Customer", type: "text", width: 100 }],
+      rows: [
+        { id: "row-1", cells: { customer: "Acme" }, scheduledDate: "2026-12-24", durationHours: 1.5 },
+        { id: "row-2", cells: { customer: "Beta" } },
+        { id: "row-3", cells: { customer: "Gamma" }, durationHours: 2 },
+      ],
+    }
+    expect(sheetToCsv(sheet)).toBe(
+      "Customer,Scheduled Date,Duration (hours)\r\nAcme,2026-12-24,1.5\r\nBeta,,\r\nGamma,,2\r\n",
+    )
+  })
+
+  it("adds no schedule columns when no row has a schedule", () => {
+    const sheet: Sheet = {
+      name: "t",
+      columns: [{ key: "customer", label: "Customer", type: "text", width: 100 }],
+      rows: [{ id: "row-1", cells: { customer: "Acme" } }],
+    }
+    expect(sheetToCsv(sheet)).toBe("Customer\r\nAcme\r\n")
+  })
+})
+
+describe("schedule columns: import", () => {
+  it("turns valid Scheduled Date and Duration (hours) columns into row fields", () => {
+    const sheet = parseCsv(
+      "Customer,Scheduled Date,Duration (hours)\nAcme,2026-12-24,1.5\nBeta,,\nGamma,2026-12-28,40\n",
+    )
+    expect(sheet.columns.map((c) => c.label)).toEqual(["Customer"])
+    expect(sheet.rows).toEqual([
+      { id: "row-1", cells: { customer: "Acme" }, scheduledDate: "2026-12-24", durationHours: 1.5 },
+      { id: "row-2", cells: { customer: "Beta" } },
+      { id: "row-3", cells: { customer: "Gamma" }, scheduledDate: "2026-12-28", durationHours: 40 },
+    ])
+  })
+
+  it("matches headers case-insensitively and ignores surrounding spaces", () => {
+    const sheet = parseCsv(" customer ,  scheduled DATE ,DURATION (HOURS)\nAcme,2026-12-24,2\n")
+    expect(sheet.columns.map((c) => c.label)).toEqual(["customer"])
+    expect(sheet.rows[0]).toMatchObject({ scheduledDate: "2026-12-24", durationHours: 2 })
+  })
+
+  it("keeps a schedule column as an ordinary column when a value is not a real date", () => {
+    const sheet = parseCsv("Customer,Scheduled Date\nAcme,2026-02-30\n")
+    expect(sheet.columns.map((c) => c.key)).toEqual(["customer", "scheduled_date"])
+    expect(sheet.rows[0]!.scheduledDate).toBeUndefined()
+    expect(sheet.rows[0]!.cells["scheduled_date"]).toBe("2026-02-30")
+  })
+
+  it("keeps a duration column as an ordinary column when a value is out of range or not a plain number", () => {
+    for (const bad of ["0", "-1", "41", "1,5", "two", "1e1"]) {
+      const sheet = parseCsv(`Customer,Duration (hours)\nAcme,"${bad}"\n`)
+      expect(sheet.columns.map((c) => c.key)).toEqual(["customer", "duration_hours"])
+      expect(sheet.rows[0]!.durationHours).toBeUndefined()
+    }
+  })
+
+  it("converts a valid schedule column even when the other one stays ordinary", () => {
+    const sheet = parseCsv("Customer,Scheduled Date,Duration (hours)\nAcme,2026-12-24,soon\n")
+    expect(sheet.columns.map((c) => c.key)).toEqual(["customer", "duration_hours"])
+    expect(sheet.rows[0]).toMatchObject({ scheduledDate: "2026-12-24" })
+    expect(sheet.rows[0]!.durationHours).toBeUndefined()
+  })
+
+  it("keeps schedule columns as ordinary columns when nothing else would remain", () => {
+    const sheet = parseCsv("Scheduled Date,Duration (hours)\n2026-12-24,2\n")
+    expect(sheet.columns.map((c) => c.key)).toEqual(["scheduled_date", "duration_hours"])
+    expect(sheet.rows[0]!.scheduledDate).toBeUndefined()
+  })
+
+  it("uses the last valid header when a label appears twice", () => {
+    const sheet = parseCsv("Customer,Scheduled Date,Scheduled Date\nAcme,soon,2026-12-24\n")
+    expect(sheet.columns.map((c) => c.key)).toEqual(["customer", "scheduled_date"])
+    expect(sheet.rows[0]!.cells["scheduled_date"]).toBe("soon")
+    expect(sheet.rows[0]!.scheduledDate).toBe("2026-12-24")
+  })
+})
+
+describe("schedule columns: round trip", () => {
+  it("export then import keeps the schedule fields, columns and values", () => {
+    const original = parseCsv(
+      "Customer,Amount,Scheduled Date,Duration (hours)\n" +
+        "Acme,\"$1,200\",2026-12-24,4\n" +
+        "Beta,300,,\n" +
+        "Gamma,9000,2026-12-28,0.5\n",
+      "Schedule",
+    )
+    const exported = sheetToCsv(original)
+    expect(exported.split("\r\n")[0]).toBe("Customer,Amount,Scheduled Date,Duration (hours)")
+
+    const again = parseCsv(exported, "Schedule")
+    expect(again.columns.map((c) => [c.key, c.label, c.type])).toEqual(
+      original.columns.map((c) => [c.key, c.label, c.type]),
+    )
+    expect(again.rows).toEqual(original.rows)
+    expect(again.rows[1]!.scheduledDate).toBeUndefined()
+    expect(again.rows[2]!.durationHours).toBe(0.5)
+  })
+
+  it("keeps an ordinary Scheduled Date column that has invalid values next to the schedule field", () => {
+    const sheet: Sheet = {
+      name: "t",
+      columns: [
+        { key: "customer", label: "Customer", type: "text", width: 100 },
+        { key: "note_date", label: "Scheduled Date", type: "text", width: 100 },
+      ],
+      rows: [{ id: "row-1", cells: { customer: "Acme", note_date: "soon" }, scheduledDate: "2026-12-24" }],
+    }
+    const again = parseCsv(sheetToCsv(sheet))
+    expect(again.columns.map((c) => c.key)).toEqual(["customer", "scheduled_date"])
+    expect(again.rows[0]!.cells["scheduled_date"]).toBe("soon")
+    expect(again.rows[0]!.scheduledDate).toBe("2026-12-24")
+  })
+})
+
+describe("imported schedule", () => {
+  it("snaps weekend dates and odd durations to the timeline's grid", () => {
+    const { rows } = parseCsv("Name,Scheduled Date,Duration (hours)\nA,2026-12-26,1.3\n")
+    expect(rows[0]).toMatchObject({ scheduledDate: "2026-12-28", durationHours: 1.5 })
+  })
+})

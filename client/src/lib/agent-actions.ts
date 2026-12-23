@@ -1,6 +1,7 @@
 import type {
   AgentFillRequest,
   AgentJob,
+  AgentTimelineRequest,
   CellChange,
   CellRef,
   CellUpdate,
@@ -8,17 +9,38 @@ import type {
   GridSelection,
   OpsGridHandle,
   Sheet,
+  TimelineUpdate,
 } from "../types/workspace"
+import {
+  SCHEDULE_DATE,
+  SCHEDULE_HOURS,
+  fromTimelineUpdate,
+  readValue,
+  resolveSchedule,
+  timelineColumns,
+} from "./schedule"
 import { parseSse } from "./sse"
 
+export type JobKind = "fill" | "timeline"
+
 export interface RunnerJob extends AgentJob {
+  kind: JobKind
+  /** Why a finished job changed nothing. */
+  note?: string
   /** Targets left alone because the user edited them during the job. */
   skipped: number
   /** Targets the agent finished without giving a value. */
   missing: number
 }
 
-export const idleJob: RunnerJob = { status: "idle", filled: 0, total: 0, skipped: 0, missing: 0 }
+export const idleJob: RunnerJob = {
+  kind: "fill",
+  status: "idle",
+  filled: 0,
+  total: 0,
+  skipped: 0,
+  missing: 0,
+}
 
 export function isJobActive(job: AgentJob) {
   return job.status === "thinking" || job.status === "running" || job.status === "paused"
@@ -66,11 +88,14 @@ function normalize(value: string, type: ColumnType): string | undefined {
 const unreachable = "Can't reach the agent server. Check that it's running on port 8787."
 const unexpected = "The agent server sent an unexpected response."
 const cutOff = "The agent's reply was cut off."
+const noMatch = "No blocks matched that instruction."
 
-async function requestStream(body: AgentFillRequest, signal: AbortSignal) {
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+async function post(url: string, body: AgentFillRequest | AgentTimelineRequest, signal: AbortSignal) {
   let response: Response
   try {
-    response = await fetch("/api/agent-fill", {
+    response = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -79,22 +104,33 @@ async function requestStream(body: AgentFillRequest, signal: AbortSignal) {
   } catch {
     throw new Error(unreachable)
   }
-  if (response.ok) {
-    if (response.body && response.headers.get("content-type")?.startsWith("text/event-stream"))
-      return response.body
-    throw new Error(unexpected)
-  }
+  if (response.ok) return response
   const data: unknown = await response.json().catch(() => undefined)
-  const message = (data as { error?: unknown } | undefined)?.error
-  if (typeof message === "string" && message) throw new Error(message)
+  const error = (data as { error?: unknown } | undefined)?.error
+  if (typeof error === "string" && error) throw new Error(error)
   // The dev proxy answers with a bare 5xx when nothing is listening behind it.
   throw new Error(`Agent server error (${response.status}). Check that it's running on port 8787.`)
+}
+
+function isTimelineUpdate(value: unknown): value is TimelineUpdate {
+  if (!value || typeof value !== "object") return false
+  const { rowId, scheduledDate, durationHours, category } = value as Record<string, unknown>
+  return (
+    typeof rowId === "string" &&
+    (scheduledDate === undefined || typeof scheduledDate === "string") &&
+    (durationHours === undefined || Number.isFinite(durationHours)) &&
+    (category === undefined || typeof category === "string")
+  )
 }
 
 export interface AgentRunnerOptions {
   getGrid(): OpsGridHandle | null
   /** Must reflect a write as soon as it is applied, not after the next render. */
   getRows(): Sheet["rows"]
+  /** Writes a schedule key; cells go through the grid. */
+  applySchedule?(update: CellUpdate): void
+  /** One call per value the agent actually changed. */
+  onApply?(change: CellChange): void
   onChange(job: RunnerJob): void
   delayMs?: number
 }
@@ -106,7 +142,18 @@ export interface AgentStart {
   targets: CellRef[]
 }
 
+export interface TimelineStart {
+  prompt: string
+  rows: Sheet["rows"]
+  columns: Sheet["columns"]
+  today: string
+  targetRowIds: string[]
+}
+
 interface Run {
+  id: string
+  /** Keys the user edited since the job started. */
+  edited: Set<string>
   abort: AbortController
   /** Targets not yet filled or skipped. */
   pending: Set<string>
@@ -125,10 +172,12 @@ interface Run {
 // A backlog is paced to clear in about this long, so the grid never trails far behind.
 const maxBacklogMs = 5_000
 
-export function createAgentRunner({ getGrid, getRows, onChange, delayMs = 180 }: AgentRunnerOptions) {
+let runs = 0
+
+export function createAgentRunner(options: AgentRunnerOptions) {
+  const { getGrid, getRows, onChange, delayMs = 180 } = options
   let job = idleJob
   let run: Run | null = null
-  let history: CellChange[] = []
 
   function set(patch: Partial<RunnerJob>) {
     job = { ...job, ...patch }
@@ -144,14 +193,23 @@ export function createAgentRunner({ getGrid, getRows, onChange, delayMs = 180 }:
     set(patch)
   }
 
-  function write(update: CellUpdate) {
-    const grid = getGrid()
-    if (!grid) throw new Error("The grid isn't available.")
-    const row = getRows().find((item) => item.id === update.rowId)
-    const oldValue = row?.cells[update.columnKey] ?? ""
-    grid.applyUpdate(update)
-    const { rowId, columnKey, value } = update
-    history.push({ rowId, columnKey, oldValue, newValue: value })
+  function write(runId: string, update: CellUpdate) {
+    const { rowId, columnKey } = update
+    const read = () => {
+      const row = getRows().find((item) => item.id === rowId)
+      return row ? readValue(row, columnKey) : ""
+    }
+    const oldValue = read()
+    if (columnKey === SCHEDULE_DATE || columnKey === SCHEDULE_HOURS) {
+      if (!options.applySchedule) throw new Error("The timeline isn't available.")
+      options.applySchedule(update)
+    } else {
+      const grid = getGrid()
+      if (!grid) throw new Error("The grid isn't available.")
+      grid.applyUpdate(update)
+    }
+    const newValue = read()
+    if (oldValue !== newValue) options.onApply?.({ runId, rowId, columnKey, oldValue, newValue })
   }
 
   /** Applies the next queued cell when it is due, or ends a finished job. */
@@ -180,9 +238,9 @@ export function createAgentRunner({ getGrid, getRows, onChange, delayMs = 180 }:
     const delay = Math.min(delayMs, maxBacklogMs / current.peak)
     const update = queue.shift()!
     try {
-      write(update)
+      write(current.id, update)
     } catch (error) {
-      return end({ status: "error", error: error instanceof Error ? error.message : String(error) })
+      return end({ status: "error", error: message(error) })
     }
     pending.delete(cellKey(update))
     current.nextAt = Date.now() + delay
@@ -212,7 +270,8 @@ export function createAgentRunner({ getGrid, getRows, onChange, delayMs = 180 }:
     const columnKeys = [...new Set(targets.map((cell) => cell.columnKey))]
     let body: ReadableStream<Uint8Array>
     try {
-      body = await requestStream(
+      const response = await post(
+        "/api/agent-fill",
         {
           prompt,
           rows: rows.filter((row) => wanted.has(row.id)),
@@ -224,9 +283,12 @@ export function createAgentRunner({ getGrid, getRows, onChange, delayMs = 180 }:
         },
         current.abort.signal
       )
+      if (!response.body || !response.headers.get("content-type")?.startsWith("text/event-stream"))
+        throw new Error(unexpected)
+      body = response.body
     } catch (error) {
       if (run !== current) return
-      end({ status: "error", error: error instanceof Error ? error.message : String(error) })
+      end({ status: "error", error: message(error) })
       return
     }
 
@@ -250,11 +312,89 @@ export function createAgentRunner({ getGrid, getRows, onChange, delayMs = 180 }:
     pump(current)
   }
 
+  /** The timeline's source answers all at once, so the total is known only then. */
+  async function loadTimeline(current: Run, { prompt, rows, columns, today, targetRowIds }: TimelineStart) {
+    const wanted = new Set(targetRowIds)
+    const sent = rows
+      .map((row, index) => ({ ...row, ...resolveSchedule(row, index, today) }))
+      .filter((row) => wanted.has(row.id))
+    let data: unknown
+    try {
+      const response = await post(
+        "/api/agent-timeline",
+        {
+          prompt,
+          today,
+          rows: sent,
+          targetRowIds,
+          columns: columns.map(({ key, label, type }) => ({ key, label, type })),
+        },
+        current.abort.signal
+      )
+      data = await response.json().catch(() => undefined)
+      if (!Array.isArray(data) || !data.every(isTimelineUpdate)) throw new Error(unexpected)
+    } catch (error) {
+      if (run === current) end({ status: "error", error: message(error) })
+      return
+    }
+    if (run !== current) return
+
+    const lane = timelineColumns(columns).lane?.key
+    const byId = new Map(sent.map((row) => [row.id, row]))
+    const changes = new Map<string, CellUpdate>()
+    for (const update of data as TimelineUpdate[]) {
+      const row = byId.get(update.rowId)
+      if (!row) continue
+      for (const change of fromTimelineUpdate(update, lane)) {
+        const key = cellKey(change)
+        if (change.value === readValue(row, change.columnKey)) changes.delete(key)
+        else changes.set(key, change)
+      }
+    }
+    let skipped = 0
+    for (const [key, change] of changes) {
+      if (current.edited.has(key)) skipped++
+      else {
+        current.pending.add(key)
+        current.received.add(key)
+        current.queue.push(change)
+      }
+    }
+    current.peak = current.queue.length
+    current.outcome = {}
+    set({
+      status: current.paused ? "paused" : "running",
+      total: current.queue.length,
+      skipped,
+      note: changes.size ? undefined : noMatch,
+    })
+    pump(current)
+  }
+
+  function begin(kind: JobKind, keys: string[]) {
+    const pending = new Set(keys)
+    run = {
+      id: `run-${Date.now().toString(36)}-${++runs}`,
+      edited: new Set(),
+      abort: new AbortController(),
+      pending,
+      received: new Set(),
+      types: new Map(),
+      queue: [],
+      paused: false,
+      peak: 0,
+      nextAt: 0,
+    }
+    job = idleJob
+    set({ kind, status: "thinking", total: pending.size })
+    return run
+  }
+
   function stop() {
     if (run) end({ status: "idle" })
   }
 
-  /** Clears the job from the bar; its history stays. */
+  /** Clears the job from the bar. */
   function dismiss() {
     stop()
     job = idleJob
@@ -263,25 +403,20 @@ export function createAgentRunner({ getGrid, getRows, onChange, delayMs = 180 }:
 
   return {
     /** Returns false when a job is already active or there is nothing to do. */
-    start({ prompt, rows, columns, targets }: AgentStart): boolean {
-      if (run || !targets.length || !prompt.trim()) return false
-      const pending = new Set(targets.map(cellKey))
-      run = {
-        abort: new AbortController(),
-        pending,
-        received: new Set(),
-        types: new Map(columns.map((column) => [column.key, column.type])),
-        queue: [],
-        paused: false,
-        peak: 0,
-        nextAt: 0,
-      }
-      history = []
-      job = idleJob
-      set({ status: "thinking", total: pending.size, error: undefined })
-      void load(run, { prompt, rows, columns, targets })
+    start(args: AgentStart): boolean {
+      if (run || !args.targets.length || !args.prompt.trim()) return false
+      const current = begin("fill", args.targets.map(cellKey))
+      current.types = new Map(args.columns.map((column) => [column.key, column.type]))
+      void load(current, args)
       return true
     },
+    startTimeline(args: TimelineStart): boolean {
+      if (run || !args.targetRowIds.length || !args.prompt.trim()) return false
+      void loadTimeline(begin("timeline", []), args)
+      return true
+    },
+    /** The active job's run id. */
+    runId: () => run?.id ?? null,
     pause() {
       if (!run || run.paused) return
       run.paused = true
@@ -297,17 +432,10 @@ export function createAgentRunner({ getGrid, getRows, onChange, delayMs = 180 }:
     },
     stop,
     dismiss,
-    /** For a new sheet: also forgets the history. */
-    reset() {
-      history = []
-      dismiss()
-    },
-    /** Agent writes of the most recent job, oldest first. */
-    history(): readonly CellChange[] {
-      return history
-    },
     noteUserEdit(cell: CellRef) {
-      if (run?.pending.delete(cellKey(cell))) set({ total: job.total - 1, skipped: job.skipped + 1 })
+      if (!run) return
+      run.edited.add(cellKey(cell))
+      if (run.pending.delete(cellKey(cell))) set({ total: job.total - 1, skipped: job.skipped + 1 })
     },
   }
 }

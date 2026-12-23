@@ -1,4 +1,9 @@
 import type { ColumnType, OpsColumn, OpsRow, Sheet } from "../types/workspace"
+import { clampHours, isIsoDate, MAX_HOURS, toWorkday } from "./schedule"
+
+/** Header labels for the schedule fields. They are columns in the CSV, not grid columns. */
+const SCHEDULE_DATE_LABEL = "Scheduled Date"
+const DURATION_LABEL = "Duration (hours)"
 
 const MAX_TEXT_SAMPLE = 48
 const MIN_WIDTH = 90
@@ -183,11 +188,51 @@ function estimateWidth(label: string, values: string[]): number {
   return Math.round(Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, chars * 8 + 32)))
 }
 
+/* ---------- Schedule columns ---------- */
+
+/** "8", "2.5", ".5": a plain positive number no greater than the grid's maximum. */
+function isScheduleHours(value: string): boolean {
+  if (!/^(\d+\.?\d*|\.\d+)$/.test(value)) return false
+  const n = Number(value)
+  return n > 0 && n <= MAX_HOURS
+}
+
+interface ScheduleColumns {
+  date?: number
+  hours?: number
+}
+
+/**
+ * Finds the header that carries each schedule field. Among headers with the
+ * label, the last one whose non-empty values are all valid wins. Any others
+ * stay ordinary columns.
+ */
+function findScheduleColumns(labels: string[], body: string[][]): ScheduleColumns {
+  const pick = (label: string, valid: (value: string) => boolean): number | undefined => {
+    let found: number | undefined
+    labels.forEach((header, i) => {
+      if (header.trim().toLowerCase() !== label.toLowerCase()) return
+      const values = body.map((r) => (r[i] ?? "").trim()).filter((v) => v !== "")
+      if (values.every(valid)) found = i
+    })
+    return found
+  }
+  const schedule: ScheduleColumns = {
+    date: pick(SCHEDULE_DATE_LABEL, isIsoDate),
+    hours: pick(DURATION_LABEL, isScheduleHours),
+  }
+  // A sheet made only of schedule columns keeps them as ordinary columns.
+  const scheduled = [schedule.date, schedule.hours].filter((i) => i !== undefined).length
+  return scheduled === labels.length ? {} : schedule
+}
+
 /* ---------- Public API ---------- */
 
 /**
  * Parses CSV text (RFC 4180) into a Sheet. Throws Error with a readable message
  * for an empty file, a missing header, or an unterminated quoted field.
+ * "Scheduled Date" and "Duration (hours)" columns with valid values become the
+ * row's schedule fields rather than grid columns.
  */
 export function parseCsv(text: string, name = "Untitled"): Sheet {
   const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
@@ -219,22 +264,34 @@ export function parseCsv(text: string, name = "Untitled"): Sheet {
     ),
   )
 
-  const columns: OpsColumn[] = labels.map((label, i) => {
+  const schedule = findScheduleColumns(labels, body)
+  const scheduleIndexes = new Set([schedule.date, schedule.hours])
+
+  const columns: OpsColumn[] = labels.flatMap((label, i) => {
+    if (scheduleIndexes.has(i)) return []
     const column = analyzed[i]!
-    return {
-      key: keys[i]!,
-      label,
-      type: column.type,
-      width: estimateWidth(label, column.values),
-    }
+    return [
+      {
+        key: keys[i]!,
+        label,
+        type: column.type,
+        width: estimateWidth(label, column.values),
+      },
+    ]
   })
 
-  const rows: OpsRow[] = body.map((_, j) => {
+  const rows: OpsRow[] = body.map((r, j) => {
     const cells: Record<string, string> = {}
     keys.forEach((key, i) => {
+      if (scheduleIndexes.has(i)) return
       cells[key] = analyzed[i]!.values[j] ?? ""
     })
-    return { id: `row-${j + 1}`, cells }
+    const row: OpsRow = { id: `row-${j + 1}`, cells }
+    const date = schedule.date === undefined ? "" : (r[schedule.date] ?? "").trim()
+    if (date !== "") row.scheduledDate = toWorkday(date)
+    const hours = schedule.hours === undefined ? "" : (r[schedule.hours] ?? "").trim()
+    if (hours !== "") row.durationHours = clampHours(Number(hours))
+    return row
   })
 
   return { name, columns, rows }
@@ -245,19 +302,32 @@ function escapeField(value: string): string {
   return needsQuotes ? `"${value.replace(/"/g, '""')}"` : value
 }
 
-/** Serializes a Sheet to CSV: label headers, CRLF line endings, formula-injection safe text. */
+/**
+ * Serializes a Sheet to CSV: label headers, CRLF line endings, formula-injection safe text.
+ * The schedule fields go at the end, as two columns, only when some row has one set.
+ */
 export function sheetToCsv(sheet: Sheet): string {
-  const lines: string[] = [sheet.columns.map((c) => escapeField(c.label)).join(",")]
+  const hasSchedule = sheet.rows.some((row) => !!row.scheduledDate || row.durationHours !== undefined)
+  const scheduleColumns = hasSchedule
+    ? [
+        { label: SCHEDULE_DATE_LABEL, value: (row: OpsRow) => row.scheduledDate ?? "" },
+        {
+          label: DURATION_LABEL,
+          value: (row: OpsRow) => (row.durationHours === undefined ? "" : String(row.durationHours)),
+        },
+      ]
+    : []
+
+  const header = [...sheet.columns.map((c) => c.label), ...scheduleColumns.map((c) => c.label)]
+  const lines: string[] = [header.map(escapeField).join(",")]
   for (const row of sheet.rows) {
-    lines.push(
-      sheet.columns
-        .map((col) => {
-          let value = row.cells[col.key] ?? ""
-          if (col.type === "text" && /^[=+\-@\t\r]/.test(value)) value = `'${value}`
-          return escapeField(value)
-        })
-        .join(","),
-    )
+    const cells = sheet.columns.map((col) => {
+      let value = row.cells[col.key] ?? ""
+      if (col.type === "text" && /^[=+\-@\t\r]/.test(value)) value = `'${value}`
+      return escapeField(value)
+    })
+    const schedule = scheduleColumns.map((c) => escapeField(c.value(row)))
+    lines.push([...cells, ...schedule].join(","))
   }
   return lines.join("\r\n") + "\r\n"
 }

@@ -7,7 +7,7 @@ import type { AgentFillRequest, CellUpdate, OpsRow } from "./types.js"
 export type Generate = (req: AgentFillRequest, signal: AbortSignal) => AsyncIterable<CellUpdate>
 
 /** Resolves true after `ms`, or false early if the signal aborts first. */
-function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
+export function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve(false)
     const onAbort = () => {

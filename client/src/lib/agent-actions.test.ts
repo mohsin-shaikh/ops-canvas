@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { CellRef, CellUpdate, OpsGridHandle, Sheet } from "../types/workspace"
+import type { CellChange, CellRef, CellUpdate, OpsGridHandle, Sheet } from "../types/workspace"
+import { SCHEDULE_DATE, SCHEDULE_HOURS, applyUpdates } from "./schedule"
 import { createAgentRunner, selectionTargets, type RunnerJob } from "./agent-actions"
 
 const columns: Sheet["columns"] = [
@@ -54,7 +55,13 @@ function setup({ respond, sheet }: { respond?: () => Promise<Response>; sheet?: 
   }
   const request = vi.fn(respond ?? (async () => stream.response))
   vi.stubGlobal("fetch", request)
+  const changes: CellChange[] = []
   const runner = createAgentRunner({
+    onApply: (change) => changes.push(change),
+    applySchedule: (update) => {
+      applied.push(update)
+      rows = applyUpdates(rows, [update])
+    },
     getGrid: () => grid,
     getRows: () => rows,
     onChange: (next) => (job = next),
@@ -62,7 +69,7 @@ function setup({ respond, sheet }: { respond?: () => Promise<Response>; sheet?: 
   const start = (cells = targets) =>
     runner.start({ prompt: "go", rows, columns: sheet?.columns ?? columns, targets: cells })
   const init = () => (request.mock.calls[0] as unknown as [string, RequestInit])[1]
-  return { runner, start, stream, applied, request, init, job: () => job, setRows: (next: Sheet["rows"]) => (rows = next) }
+  return { runner, start, stream, applied, changes, rows: () => rows, request, init, job: () => job, setRows: (next: Sheet["rows"]) => (rows = next) }
 }
 
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms)
@@ -230,7 +237,7 @@ describe("agent runner", () => {
   })
 
   it("records old values as of each write", async () => {
-    const { runner, start, stream, setRows } = setup()
+    const { runner, start, stream, setRows, changes } = setup()
     start()
     await tick()
     runner.pause()
@@ -243,17 +250,13 @@ describe("agent runner", () => {
     ])
     runner.resume()
     await tick(1000)
-    expect(runner.history()).toEqual([
-      { ...targets[0], oldValue: "changed", newValue: "v0" },
-      { ...targets[1], oldValue: "was", newValue: "v1" },
+    const runId = changes[0]!.runId
+    expect(changes).toEqual([
+      { ...targets[0], runId, oldValue: "changed", newValue: "v0" },
+      { ...targets[1], runId, oldValue: "was", newValue: "v1" },
     ])
-    runner.dismiss()
-    expect(runner.history()).toHaveLength(2)
-    start()
-    expect(runner.history()).toHaveLength(0)
-    await tick()
-    runner.reset()
-    expect(runner.history()).toHaveLength(0)
+    start([targets[2]!])
+    expect(runner.runId()).not.toBe(runId)
   })
 
   it.each([
@@ -315,4 +318,85 @@ it("targets selected cells, or the empty cells of selected rows", () => {
   const sheet: Sheet = { name: "s", columns, rows: [{ id: "1", cells: { a: "x", b: "" } }] }
   expect(selectionTargets(sheet, { rowIds: ["1"], cells: [] })).toEqual([{ rowId: "1", columnKey: "b" }])
   expect(selectionTargets(sheet, { rowIds: ["1"], cells: [targets[0]!] })).toEqual([targets[0]])
+})
+
+describe("timeline source", () => {
+  const sheet: Partial<Sheet> = {
+    columns: [
+      { key: "a", label: "Customer", type: "text", width: 1 },
+      { key: "b", label: "Category", type: "text", width: 1 },
+    ],
+  }
+  const today = "2026-12-21" // Monday
+  const go = (t: ReturnType<typeof setup>, targetRowIds = ["1", "2"]) =>
+    t.runner.startTimeline({ prompt: "move", rows: t.rows(), columns: sheet.columns!, today, targetRowIds })
+  const answer = (body: unknown) => setup({ sheet: undefined, respond: async () => Response.json(body) })
+
+  it("sends resolved rows and applies each changed field", async () => {
+    const t = answer([
+      { rowId: "1", scheduledDate: "2026-12-24", durationHours: 4, category: "Remind" },
+      { rowId: "2", durationHours: 1 },
+      { rowId: "3", durationHours: 1 },
+    ])
+    expect(go(t)).toBe(true)
+    expect(t.job()).toMatchObject({ kind: "timeline", status: "thinking", total: 0 })
+    expect(t.start()).toBe(false)
+    await tick(1000)
+    const body = JSON.parse(t.init().body as string)
+    expect(body.today).toBe(today)
+    expect(body.targetRowIds).toEqual(["1", "2"])
+    expect(body.rows.map((r: { scheduledDate: string }) => r.scheduledDate)).toEqual(["2026-12-21", "2026-12-22"])
+    // "b" is the lane column here; row 1 keeps its default 4 hours and row 3 isn't targeted.
+    expect(t.applied.map((u) => [u.rowId, u.columnKey, u.value])).toEqual([
+      ["1", SCHEDULE_DATE, "2026-12-24"],
+      ["1", "b", "Remind"],
+      ["2", SCHEDULE_HOURS, "1"],
+    ])
+    expect(t.changes).toHaveLength(3)
+    expect(t.changes[0]).toMatchObject({ oldValue: "", newValue: "2026-12-24" })
+    expect(t.job()).toMatchObject({ status: "done", filled: 3, total: 3 })
+  })
+
+  it("skips what the user edited while waiting, and paces the rest under pause", async () => {
+    const t = answer([{ rowId: "1", durationHours: 1 }, { rowId: "2", durationHours: 1 }])
+    go(t)
+    t.runner.noteUserEdit({ rowId: "1", columnKey: SCHEDULE_HOURS })
+    t.runner.pause()
+    await tick(1000)
+    expect(t.applied).toHaveLength(0)
+    expect(t.job()).toMatchObject({ status: "paused", total: 1, skipped: 1 })
+    t.runner.resume()
+    await tick(1000)
+    expect(t.applied.map((u) => u.rowId)).toEqual(["2"])
+    expect(t.job().status).toBe("done")
+  })
+
+  it("says when nothing matched", async () => {
+    const t = answer([])
+    go(t)
+    await tick()
+    expect(t.job()).toMatchObject({ status: "done", total: 0, note: "No blocks matched that instruction." })
+  })
+
+  it("stops without applying a late reply", async () => {
+    const t = answer([{ rowId: "1", durationHours: 1 }])
+    go(t)
+    t.runner.stop()
+    await tick(1000)
+    expect(t.applied).toHaveLength(0)
+    expect(t.job().status).toBe("idle")
+  })
+
+  it.each([
+    [async () => Response.json({ updates: [] }), "unexpected response"],
+    [async () => Response.json([{ rowId: 1 }]), "unexpected response"],
+    [async () => Response.json([{ rowId: "1", durationHours: "2" }]), "unexpected response"],
+    [async () => Response.json({ error: "Model overloaded" }, { status: 502 }), "Model overloaded"],
+  ])("reports bad replies", async (respond, text) => {
+    const t = setup({ respond })
+    go(t)
+    await tick()
+    expect(t.job().status).toBe("error")
+    expect(t.job().error).toContain(text)
+  })
 })

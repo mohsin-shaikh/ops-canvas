@@ -2,22 +2,17 @@ import { Hono } from "hono"
 import { cors } from "hono/cors"
 import { streamSSE } from "hono/streaming"
 import type { Generate } from "./generate.js"
-import type { AgentFillRequest, ColumnType, OpsRow } from "./types.js"
+import { mockGenerateTimeline } from "./timeline-mock.js"
+import {
+  RequestError,
+  cleanTimelineUpdates,
+  validateTimelineRequest,
+  type GenerateTimeline,
+} from "./timeline.js"
+import { isRecord, isStringArray, parseColumns, parseRows } from "./validate.js"
+import type { AgentFillRequest } from "./types.js"
 
 const MAX_TARGET_CELLS = 5000
-const COLUMN_TYPES: readonly ColumnType[] = ["text", "number", "currency", "boolean"]
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v)
-}
-
-function isStringArray(v: unknown): v is string[] {
-  return Array.isArray(v) && v.every((x) => typeof x === "string")
-}
-
-function isColumnType(v: unknown): v is ColumnType {
-  return typeof v === "string" && (COLUMN_TYPES as readonly string[]).includes(v)
-}
 
 /** Returns the parsed request, or a readable error message. */
 function validateFillRequest(body: unknown): AgentFillRequest | string {
@@ -26,34 +21,14 @@ function validateFillRequest(body: unknown): AgentFillRequest | string {
 
   if (typeof prompt !== "string" || prompt.trim() === "") return "prompt must be a non-empty string."
 
-  if (!Array.isArray(rows)) return "rows must be an array."
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i]
-    if (!isRecord(row) || typeof row.id !== "string") return `rows[${i}] must have a string id.`
-    if (!isRecord(row.cells)) return `rows[${i}].cells must be an object.`
-    for (const [key, value] of Object.entries(row.cells)) {
-      if (typeof value !== "string") return `rows[${i}].cells.${key} must be a string.`
-    }
-  }
+  const parsedRows = parseRows(rows)
+  if (typeof parsedRows === "string") return parsedRows
 
   if (!isStringArray(targetRowIds)) return "targetRowIds must be an array of strings."
   if (!isStringArray(targetColumnKeys)) return "targetColumnKeys must be an array of strings."
 
-  let parsedColumns: AgentFillRequest["columns"]
-  if (columns !== undefined) {
-    if (!Array.isArray(columns)) return "columns must be an array when given."
-    parsedColumns = []
-    for (let i = 0; i < columns.length; i++) {
-      const col = columns[i]
-      if (!isRecord(col)) return `columns[${i}] must be an object.`
-      if (typeof col.key !== "string") return `columns[${i}].key must be a string.`
-      if (typeof col.label !== "string") return `columns[${i}].label must be a string.`
-      if (!isColumnType(col.type)) {
-        return `columns[${i}].type must be one of "text", "number", "currency" or "boolean".`
-      }
-      parsedColumns.push({ key: col.key, label: col.label, type: col.type })
-    }
-  }
+  const parsedColumns = parseColumns(columns)
+  if (typeof parsedColumns === "string") return parsedColumns
 
   const cellCount = targetRowIds.length * targetColumnKeys.length
   if (cellCount > MAX_TARGET_CELLS) {
@@ -62,7 +37,7 @@ function validateFillRequest(body: unknown): AgentFillRequest | string {
 
   return {
     prompt,
-    rows: rows as OpsRow[],
+    rows: parsedRows,
     targetRowIds,
     targetColumnKeys,
     ...(parsedColumns ? { columns: parsedColumns } : {}),
@@ -73,7 +48,7 @@ function validateFillRequest(body: unknown): AgentFillRequest | string {
  * Builds the HTTP app around a Generate. Tests pass a fake Generate and call
  * app.request() without listening on a port.
  */
-export function createApp(generate: Generate) {
+export function createApp(generate: Generate, generateTimeline: GenerateTimeline = mockGenerateTimeline) {
   const app = new Hono()
 
   app.use("/api/*", cors({ origin: "http://localhost:5173" }))
@@ -119,6 +94,36 @@ export function createApp(generate: Generate) {
         c.req.raw.signal.removeEventListener("abort", abort)
       }
     })
+  })
+
+  app.post("/api/agent-timeline", async (c) => {
+    let body: unknown
+    try {
+      body = await c.req.json()
+    } catch {
+      return c.json({ error: "Request body must be valid JSON." }, 400)
+    }
+
+    const parsed = validateTimelineRequest(body)
+    if (typeof parsed === "string") return c.json({ error: parsed }, 400)
+
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    c.req.raw.signal.addEventListener("abort", abort, { once: true })
+
+    try {
+      const updates = await generateTimeline(parsed, controller.signal)
+      return c.json(cleanTimelineUpdates(updates, parsed))
+    } catch (err) {
+      if (controller.signal.aborted) return c.json({ error: "Request was cancelled." }, 408)
+      // Readable problems with the command itself, such as an unrecognized prompt.
+      if (err instanceof RequestError) return c.json({ error: err.message }, 400)
+      const message = err instanceof Error ? err.message : "Unknown error"
+      console.error("agent-timeline failed:", message)
+      return c.json({ error: `Agent timeline failed: ${message}` }, 502)
+    } finally {
+      c.req.raw.signal.removeEventListener("abort", abort)
+    }
   })
 
   return app

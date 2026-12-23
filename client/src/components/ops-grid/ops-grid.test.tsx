@@ -218,7 +218,10 @@ describe("OpsGrid", () => {
     expect(log.rows[0]!.cells.flagged).toBe("false")
     expect(document.activeElement).toBe(cell(1, 7))
     await user.click(cell(1, 1))
+    const writes = log.sources.length
     await user.keyboard("{Shift>}{ArrowRight}{/Shift}{Delete}")
+    // One report per cleared cell; the app applies each on its own.
+    expect(log.sources.length - writes).toBe(2)
     expect(log.rows[0]!.cells.customer).toBe("")
     expect(log.rows[0]!.cells.amount).toBe("")
   })
@@ -247,6 +250,24 @@ describe("OpsGrid", () => {
     expect(document.activeElement).toBe(input)
     await user.keyboard("{Enter}")
     expect(log.rows[0]!.cells.customer).toBe("Agent")
+  })
+
+  it("marks cells awaiting review with their previous value", () => {
+    const pending = new Map([["row-1:amount", "5"], ["row-1:flagged", ""]])
+    render(
+      <OpsGrid
+        columns={sampleSheet.columns}
+        rows={sampleSheet.rows}
+        selection={{ rowIds: [], cells: [] }}
+        pending={pending}
+        onRowsChange={() => {}}
+        onSelectionChange={() => {}}
+      />
+    )
+    const marked = [...document.querySelectorAll("[data-pending]")]
+    expect(marked.map((el) => el.getAttribute("title"))).toEqual(["Was: $5.00", "Was empty"])
+    expect(marked[0]!.textContent).toBe("$7,850.00, changed by agent. Was: $5.00")
+    expect(marked[1]!.querySelector('[role="switch"]')).toBeTruthy()
   })
 
   it("supports select, clearSelection and focusCell from the handle", () => {

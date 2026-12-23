@@ -1,7 +1,7 @@
 "use client"
 
 import { createParts, usePart, usePrimitive } from "@ui-sdk/react/primitive"
-import { forwardRef, useImperativeHandle, useRef, type CSSProperties } from "react"
+import { forwardRef, memo, useImperativeHandle, useRef, type CSSProperties } from "react"
 import type { GridSelection, OpsColumn, OpsGridHandle, OpsGridProps, OpsRow } from "../../types/workspace"
 import { HEADER, ROW_HEADER, ROW_HEIGHT, cellKey, opsGrid, parseKey } from "./ops-grid-primitive"
 import "./ops-grid.css"
@@ -41,11 +41,26 @@ function toSelection(keys: string[], rows: OpsRow[], columns: OpsColumn[]): Grid
   return { cells, rowIds: rows.filter((row) => picked.has(row.id)).map((row) => row.id) }
 }
 
-function DataCell({ row, column, label }: { row: OpsRow; column: OpsColumn; label: string }) {
+function previously(value: string, type: OpsColumn["type"]) {
+  if (value === "") return "Was empty"
+  return `Was: ${type === "boolean" ? (value === "true" ? "Yes" : "No") : format(value, type)}`
+}
+
+interface DataCellProps {
+  row: OpsRow
+  column: OpsColumn
+  label: string
+  /** Set while an agent change awaits review. */
+  before?: string
+}
+
+// Memoized so one agent write rerenders one cell; the parts follow grid state themselves.
+const DataCell = memo(function DataCell({ row, column, label, before }: DataCellProps) {
   const key = cellKey(row.id, column.key)
   const value = row.cells[column.key] ?? ""
   const numeric = column.type === "number" || column.type === "currency"
   const shown = format(value, column.type)
+  const was = before === undefined ? undefined : previously(before, column.type)
   return (
     <Parts.Cell
       value={key}
@@ -53,6 +68,8 @@ function DataCell({ row, column, label }: { row: OpsRow; column: OpsColumn; labe
       column={column.key}
       className={`ops-cell ${numeric ? "justify-end tabular-nums" : ""}`}
       style={{ width: column.width }}
+      title={was}
+      data-pending={was ? "" : undefined}
     >
       {(state) =>
         state.editing ? (
@@ -62,27 +79,32 @@ function DataCell({ row, column, label }: { row: OpsRow; column: OpsColumn; labe
             spellCheck={false}
             autoComplete="off"
           />
-        ) : column.type === "boolean" ? (
-          <Parts.Toggle
-            value={key}
-            checked={value === "true"}
-            aria-label={`${column.label}, ${label}`}
-            className="ops-switch"
-          >
-            <span aria-hidden="true" />
-          </Parts.Toggle>
         ) : (
-          <span className="truncate" title={shown || undefined}>
-            {shown}
-          </span>
+          <>
+            {column.type === "boolean" ? (
+              <Parts.Toggle
+                value={key}
+                checked={value === "true"}
+                aria-label={`${column.label}, ${label}`}
+                className="ops-switch"
+              >
+                <span aria-hidden="true" />
+              </Parts.Toggle>
+            ) : (
+              <span className="truncate" title={was ? undefined : shown || undefined}>
+                {shown}
+              </span>
+            )}
+            {was && <span className="sr-only">, changed by agent. {was}</span>}
+          </>
         )
       }
     </Parts.Cell>
   )
-}
+})
 
 export const OpsGrid = forwardRef<OpsGridHandle, OpsGridProps>(function OpsGrid(
-  { columns, rows, selection, onRowsChange, onSelectionChange, className },
+  { columns, rows, selection, onRowsChange, onSelectionChange, pending, className },
   ref
 ) {
   const selected = useSelectedKeys(selection)
@@ -175,7 +197,13 @@ export const OpsGrid = forwardRef<OpsGridHandle, OpsGridProps>(function OpsGrid(
                       )}
                     </Parts.Cell>
                     {columns.map((column) => (
-                      <DataCell key={column.key} row={row} column={column} label={label} />
+                      <DataCell
+                        key={column.key}
+                        row={row}
+                        column={column}
+                        label={label}
+                        before={pending?.get(`${row.id}:${column.key}`)}
+                      />
                     ))}
                   </Parts.Row>
                 )

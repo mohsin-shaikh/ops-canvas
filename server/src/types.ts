@@ -6,6 +6,8 @@ export type ColumnType = "text" | "number" | "currency" | "boolean"
 export interface OpsRow {
   id: string
   cells: Record<string, string>
+  scheduledDate?: string
+  durationHours?: number
 }
 
 export interface CellUpdate {
@@ -21,4 +23,20 @@ export interface AgentFillRequest {
   targetColumnKeys: string[]
   /** Labels and types of the target columns, so values fit the column. */
   columns?: { key: string; label: string; type: ColumnType }[]
+}
+
+export interface AgentTimelineRequest {
+  prompt: string
+  /** The user's local date, YYYY-MM-DD. */
+  today: string
+  rows: (OpsRow & { scheduledDate: string; durationHours: number })[]
+  targetRowIds: string[]
+  columns?: { key: string; label: string; type: ColumnType }[]
+}
+
+export interface TimelineUpdate {
+  rowId: string
+  scheduledDate?: string
+  durationHours?: number
+  category?: string
 }
