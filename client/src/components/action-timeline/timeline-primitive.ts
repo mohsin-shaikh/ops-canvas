@@ -44,6 +44,7 @@ export type TimelineOptions = {
   today: string
   selected: string[]
   pending?: ReadonlyMap<string, string>
+  preview?: ReadonlyMap<string, string>
   onRowsChange?: (rows: OpsRow[], details: ChangeDetails<EditReason> & { updates: CellUpdate[] }) => void
   onSelectedChange?: (selected: string[], details: ChangeDetails<SelectReason>) => void
   onOpenChange?: (open: boolean, details: ChangeDetails<any>) => void
@@ -58,6 +59,7 @@ export type TimelineState = PopupState & {
   today: string
   selected: string[]
   pending: ReadonlyMap<string, string> | undefined
+  preview: ReadonlyMap<string, string> | undefined
   focused: string | null
   viewport: Viewport
   window: ViewWindow
@@ -78,6 +80,7 @@ export type TimelineView = {
   patch: SchedulePatch
   selected: string[]
   pending: ReadonlyMap<string, string> | undefined
+  preview: ReadonlyMap<string, string> | undefined
   still: boolean
 }
 
@@ -131,8 +134,8 @@ function firstStop(layout: Layout) {
 const viewCache = new WeakMap<Layout, { key: unknown[]; view: TimelineView }>()
 function viewOf(state: TimelineState): TimelineView {
   const layout = layoutOf(state)
-  const { window: area, draft, selected, pending, still, focused, open, payload } = state
-  const key = [area, draft, selected, pending, still, focused, open, payload]
+  const { window: area, draft, selected, pending, preview, still, focused, open, payload } = state
+  const key = [area, draft, selected, pending, preview, still, focused, open, payload]
   let hit = viewCache.get(layout)
   if (hit && hit.key.every((value, i) => value === key[i])) return hit.view
 
@@ -158,7 +161,7 @@ function viewOf(state: TimelineState): TimelineView {
     ? Math.min(layout.maxDay, Math.ceil((area.left + area.width) / layout.dayWidth))
     : layout.maxDay
   const days = Array.from({ length: Math.max(0, to - from) }, (_, i) => from + i)
-  const view = { layout, blocks, days, window: area, draft, patch: state.drag.patch, selected, pending, still }
+  const view = { layout, blocks, days, window: area, draft, patch: state.drag.patch, selected, pending, preview, still }
   viewCache.set(layout, { key, view })
   return view
 }
@@ -173,6 +176,7 @@ export const timeline = definePrimitive({
     today: "string",
     selected: "value",
     pending: "value",
+    preview: "value",
     onRowsChange: "callback",
     onSelectedChange: "callback",
     onOpenChange: "callback",
@@ -184,7 +188,7 @@ export const timeline = definePrimitive({
     rows: options.rows,
     today: options.today,
     selected: options.selected,
-    pending: options.pending,
+    pending: options.pending, preview: options.preview,
     focused: null,
     viewport: { x: 0, y: 0, zoom: 1 },
     window: { zoom: 1, left: 0, top: 0, width: 0, height: 0 },
@@ -198,7 +202,7 @@ export const timeline = definePrimitive({
     rows: options.rows,
     today: options.today,
     selected: options.selected,
-    pending: options.pending,
+    pending: options.pending, preview: options.preview,
   }),
   live: ["viewport"],
   api: (context) => {

@@ -1,4 +1,5 @@
 import type { ColumnType } from "./types.js"
+import type { RunOptions } from "./settings-types.js"
 
 // Mirrors client/src/types/workflow.ts. Keep the two in sync by hand.
 
@@ -58,7 +59,7 @@ export type WorkflowMutation =
   | { action: "disconnect"; from: string; to: string }
   | { action: "update_node"; nodeId: string; patch: NodePatch }
 
-export interface AgentWorkflowRequest {
+export interface AgentWorkflowRequest extends RunOptions {
   prompt: string
   workflow: Workflow
   selectedNodeIds: string[]

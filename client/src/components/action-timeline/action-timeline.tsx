@@ -68,24 +68,31 @@ function Days({ view }: { view: TimelineView }) {
   )
 }
 
-function previousValues(block: Block, view: TimelineView) {
-  if (!view.pending) return []
+/** What a block's fields held before the values it shows, from the review or preview map. */
+function previousValues(block: Block, view: TimelineView, values: ReadonlyMap<string, string> | undefined, was: string) {
+  if (!values) return []
   const fields: [string, string, (value: string) => string][] = [
     [SCHEDULE_DATE, "date", (v) => (isIsoDate(v) ? dayLabel(v) : "not scheduled")],
     [SCHEDULE_HOURS, "hours", (v) => v || "not set"],
   ]
   if (view.layout.laneKey) fields.push([view.layout.laneKey, "lane", (v) => v || "Uncategorized"])
   return fields.flatMap(([key, name, show]) => {
-    const value = view.pending!.get(`${block.id}:${key}`)
-    return value === undefined ? [] : [`${name} was ${show(value)}`]
+    const value = values.get(`${block.id}:${key}`)
+    return value === undefined ? [] : [`${name}${was} ${show(value)}`]
   })
 }
 
 function TimelineBlock({ block, view }: { block: Block; view: TimelineView }) {
   const draft = view.draft?.key === block.id ? view.draft : undefined
   const box = draft?.box ?? { x: block.x, y: block.y, width: block.width }
-  const before = previousValues(block, view)
-  const changed = before.length ? `Proposed change: ${before.join(", ")}` : ""
+  const now = previousValues(block, view, view.preview, "")
+  // A preview hides the review state underneath it.
+  const before = now.length ? [] : previousValues(block, view, view.pending, " was")
+  const changed = now.length
+    ? `Preview. Now: ${now.join(", ")}`
+    : before.length
+      ? `Proposed change: ${before.join(", ")}`
+      : ""
   const name = describe(block, view.layout)
   const narrow = box.width < 70
   return (
@@ -99,6 +106,7 @@ function TimelineBlock({ block, view }: { block: Block; view: TimelineView }) {
       data-late={block.late ? "" : undefined}
       data-high={block.high ? "" : undefined}
       data-pending={before.length ? "" : undefined}
+      data-preview={now.length ? "" : undefined}
       data-narrow={narrow ? "" : undefined}
     >
       <span className="tl-name">{block.customer}</span>
@@ -274,6 +282,7 @@ export function ActionTimeline({
   onSelectionChange,
   onChange,
   pending,
+  preview,
   className,
 }: ActionTimelineProps) {
   const handle = usePrimitive(timeline, {
@@ -282,6 +291,7 @@ export function ActionTimeline({
     today,
     selected: selection,
     pending,
+    preview,
     onRowsChange: (_next, details) => onChange(details.updates),
     onSelectedChange: (ids) => onSelectionChange(ids),
   })
@@ -312,6 +322,7 @@ export function ActionTimeline({
               <li data-kind="late">Overdue (days late)</li>
               <li data-kind="high">High value, over {formatAmount("5000")}</li>
               {pending?.size ? <li data-kind="pending">Proposed change</li> : null}
+              {preview?.size ? <li data-kind="preview">Preview</li> : null}
             </ul>
           </div>
           <div className="tl-grid">

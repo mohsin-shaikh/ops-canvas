@@ -116,3 +116,27 @@ describe("history", () => {
     expect(total).toBeLessThan(2000)
   })
 })
+
+describe("approved changes", () => {
+  const change = (oldValue: string, newValue: string, runId = "r") => ({
+    runId,
+    rowId: "1",
+    columnKey: "a",
+    oldValue,
+    newValue,
+  })
+
+  it("never wait for review but can be undone", () => {
+    const state = record(emptyHistory, change("", "A"), { approved: true })
+    expect(pending(state).size).toBe(0)
+    expect(undoLast(state, () => "A").updates).toEqual([{ rowId: "1", columnKey: "a", value: "" }])
+  })
+
+  it("are the value a later risky change waits against", () => {
+    let state = record(emptyHistory, change("", "A"), { approved: true })
+    state = record(state, change("A", "B", "s"))
+    expect(pending(state).get("1:a")).toBe("A")
+    // Undoing the risky run leaves only the approved change, so nothing waits.
+    expect(pending(undoLast(state, () => "B").state).size).toBe(0)
+  })
+})

@@ -1,9 +1,9 @@
-import { describeProviderError, logProviderError, createOpenAIClient, type OpenAIGenerateOptions } from "./openai.js"
+import { describeProviderError, logProviderError } from "./openai.js"
+import type { LlmPool } from "./llm.js"
 import { NdjsonParser } from "./ndjson.js"
 import type { GenerateWorkflow } from "./workflow.js"
 import type { AgentWorkflowRequest, WorkflowMutation } from "./workflow-types.js"
 
-const TEMPERATURE = 0.2
 const KNOWN_ACTIONS = ["add_node", "remove_node", "connect", "disconnect", "update_node"]
 
 const SYSTEM_PROMPT = `You are a workflow agent for an operations canvas. The canvas is a flow of steps. A trigger starts the flow, then filters, model steps and actions run in order.
@@ -50,17 +50,16 @@ function buildUserMessage(req: AgentWorkflowRequest): string {
  * LLM workflow generator. Returns the raw parsed lines; cleanWorkflowMutations
  * in the route checks every mutation before anything is applied.
  */
-export function createOpenAIWorkflowGenerate(options: OpenAIGenerateOptions): GenerateWorkflow {
-  const client = createOpenAIClient(options)
-
+export function createOpenAIWorkflowGenerate(pool: LlmPool): GenerateWorkflow {
   return async (req, signal) => {
+    const target = pool.target(req.model)
     let content = ""
     let finishReason: string | null | undefined
     try {
-      const completion = await client.chat.completions.create(
+      const completion = await target.client.chat.completions.create(
         {
-          model: options.model,
-          temperature: TEMPERATURE,
+          model: target.model.id,
+          ...target.params,
           messages: [
             { role: "system", content: SYSTEM_PROMPT },
             { role: "user", content: buildUserMessage(req) },
@@ -73,8 +72,8 @@ export function createOpenAIWorkflowGenerate(options: OpenAIGenerateOptions): Ge
       finishReason = choice?.finish_reason
     } catch (err) {
       if (signal.aborted) return []
-      logProviderError(err)
-      throw new Error(describeProviderError(err, options.model))
+      logProviderError(err, target.model.provider)
+      throw new Error(describeProviderError(err, target))
     }
 
     if (finishReason === "length") {

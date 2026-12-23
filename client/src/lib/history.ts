@@ -70,6 +70,8 @@ type List<T> = { head: T; tail: List<T> } | null
 interface Entry {
   seq: number
   change: CellChange
+  /** Approved as it was made: it can be undone, but never waits for review. */
+  approved: boolean
 }
 
 interface Cell {
@@ -103,10 +105,14 @@ export const pending = (state: HistoryState): ReadonlyMap<string, string> => sta
 export const canUndo = (state: HistoryState) => state.runs !== null
 export const lastRunId = (state: HistoryState) => state.runs?.head.runId
 
-export function record(state: HistoryState, change: CellChange): HistoryState {
+export function record(
+  state: HistoryState,
+  change: CellChange,
+  { approved = false }: { approved?: boolean } = {}
+): HistoryState {
   if (change.oldValue === change.newValue) return state
   const seq = state.seq + 1
-  const entry = { seq, change }
+  const entry = { seq, change, approved }
   const key = historyKey(change.rowId, change.columnKey)
   const cell = state.cells.get(key) ?? { chain: null, editedAt: 0 }
   const top = state.runs?.head.runId === change.runId ? state.runs : null
@@ -118,7 +124,8 @@ export function record(state: HistoryState, change: CellChange): HistoryState {
       tail: top ? top.tail : state.runs,
     },
     cells: state.cells.set(key, { ...cell, chain: { head: entry, tail: cell.chain } }),
-    pending: state.pending.has(key) ? state.pending : state.pending.set(key, change.oldValue),
+    pending:
+      approved || state.pending.has(key) ? state.pending : state.pending.set(key, change.oldValue),
   }
 }
 
@@ -164,7 +171,7 @@ export function undoLast(
       const threshold = Math.max(state.approvedSeq, cell.editedAt)
       let before: string | undefined
       for (let left = chain; left && left.head.seq > threshold; left = left.tail)
-        before = left.head.change.oldValue
+        if (!left.head.approved) before = left.head.change.oldValue
       pending = before === undefined ? pending.delete(key) : pending.set(key, before)
     }
     runs = runs.tail

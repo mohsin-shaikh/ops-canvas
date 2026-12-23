@@ -4,6 +4,7 @@ import { StrictMode, useImperativeHandle, useRef } from "react"
 import { afterEach, expect, it, vi } from "vitest"
 import { App } from "./App"
 import { SCHEDULE_DATE } from "./lib/schedule"
+import { fallbackModels } from "./lib/settings"
 import type { ActionTimelineProps, OpsGridHandle, OpsGridProps } from "./types/workspace"
 
 // The grid is covered by its own tests; this one records what the shell asks of it.
@@ -93,6 +94,12 @@ document.head.append(
 // The SDK keeps an empty alert of its own on the page for announcements.
 const appAlert = () =>
   screen.queryAllByRole("alert").find((el) => !el.hasAttribute("data-ui-sdk-announcer"))
+
+/** Stubs the agent endpoints; the model list asked for at start is left out of `request`'s calls. */
+const stubEndpoints = (request: (url: string, init: RequestInit) => unknown) =>
+  vi.stubGlobal("fetch", (url: string, init: RequestInit) =>
+    url === "/api/models" ? Promise.resolve(Response.json(fallbackModels)) : request(url, init)
+  )
 
 afterEach(() => {
   cleanup()
@@ -254,7 +261,7 @@ it("applies a timeline instruction, then clears review on a manual move", async 
       { rowId: "row-2", scheduledDate: "2030-01-10", durationHours: 2 },
     ])
   )
-  vi.stubGlobal("fetch", request)
+  stubEndpoints(request)
   const user = userEvent.setup()
   app()
   await user.click(screen.getByRole("tab", { name: "Action Timeline" }))
@@ -278,7 +285,7 @@ it("applies a timeline instruction, then clears review on a manual move", async 
 
 it("asks the timeline agent from the palette on that tab, and keeps prompts per tab", async () => {
   const request = vi.fn(async (_url: string, _init: RequestInit) => Response.json([]))
-  vi.stubGlobal("fetch", request)
+  stubEndpoints(request)
   const user = userEvent.setup()
   app()
   await user.click(button("pick"))
@@ -392,7 +399,7 @@ const stubAgents = () => {
       )
     )
   })
-  vi.stubGlobal("fetch", request)
+  stubEndpoints(request)
   return request
 }
 

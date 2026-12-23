@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { createOpenAIWorkflowGenerate } from "./workflow-openai.js"
+import { createLlmPool } from "./llm.js"
 import type { GenerateWorkflow } from "./workflow.js"
 import type { AgentWorkflowRequest } from "./workflow-types.js"
 
@@ -71,7 +72,7 @@ beforeEach(() => {
 // ---- Helpers ------------------------------------------------------------------------
 
 function makeGenerate(model = "fake-model"): GenerateWorkflow {
-  return createOpenAIWorkflowGenerate({ apiKey: "sk-test-SECRET123", baseURL, model, maxRetries: 0 })
+  return createOpenAIWorkflowGenerate(createLlmPool({ OPENAI_API_KEY: "sk-test-SECRET123", OPENAI_BASE_URL: baseURL, OPENAI_MODEL: model }, { maxRetries: 0 }))
 }
 
 function request(overrides: Partial<AgentWorkflowRequest> = {}): AgentWorkflowRequest {

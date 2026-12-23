@@ -12,6 +12,7 @@ export interface FlowFill {
   columns: OpsColumn[]
   targets: CellRef[]
   runId: string
+  dryRun?: boolean
 }
 
 export interface FlowFillResult {
@@ -21,9 +22,14 @@ export interface FlowFillResult {
 }
 
 export interface FlowRunnerOptions {
-  /** Must reflect a write or a new column as soon as it is made. */
-  getSheet(): Sheet
+  /** Must reflect a write or a new column as soon as it is made. A dry run sees its preview. */
+  getSheet(dryRun?: boolean): Sheet
   addColumns(columns: OpsColumn[]): void
+  /** Takes a dry run's new columns and writes instead. */
+  preview?: {
+    addColumns(columns: OpsColumn[]): void
+    write(change: CellChange): void
+  }
   /** Writes one cell and records it for undo. */
   write(change: CellChange): void
   /** Settles when the fill job ends. */
@@ -39,6 +45,7 @@ export interface FlowRunnerOptions {
 
 interface Session {
   id: string
+  dry: boolean
   paused: boolean
   stopped: boolean
   filling: boolean
@@ -70,7 +77,7 @@ function newColumn(columns: OpsColumn[], label: string, type: "text" | "boolean"
 let runs = 0
 
 export function createFlowRunner(options: FlowRunnerOptions) {
-  const { getSheet, onChange, stepMs = 700 } = options
+  const { onChange, stepMs = 700 } = options
   let state = idleFlow
   let session: Session | null = null
 
@@ -80,10 +87,15 @@ export function createFlowRunner(options: FlowRunnerOptions) {
   }
 
   const setStep = (id: string, step: FlowStep) => set({ steps: { ...state.steps, [id]: step } })
+  const sheetOf = ({ dry }: Session) => options.getSheet(dry)
+  const addColumns = ({ dry }: Session, columns: OpsColumn[]) =>
+    dry ? options.preview!.addColumns(columns) : options.addColumns(columns)
+  const write = ({ dry }: Session, change: CellChange) =>
+    dry ? options.preview!.write(change) : options.write(change)
 
   async function fill(current: Session, node: WorkflowNode, rows: OpsRow[]): Promise<string> {
     const added: OpsColumn[] = []
-    let columns = getSheet().columns
+    let columns = sheetOf(current).columns
     const outputs = node.outputs?.filter((name) => name.trim())
     let wanted: OpsColumn[] | undefined
     if (outputs?.length) {
@@ -96,7 +108,7 @@ export function createFlowRunner(options: FlowRunnerOptions) {
         return column
       })
     }
-    if (added.length) options.addColumns(added)
+    if (added.length) addColumns(current, added)
     const targets = rows.flatMap((row) =>
       (wanted ?? columns)
         .filter((column) => !row.cells[column.key])
@@ -107,10 +119,11 @@ export function createFlowRunner(options: FlowRunnerOptions) {
     current.filling = true
     const result = await options.fill({
       prompt: node.prompt?.trim() || node.label.trim() || "Fill the empty cells",
-      rows: getSheet().rows,
+      rows: sheetOf(current).rows,
       columns,
       targets,
       runId: current.id,
+      ...(current.dry && { dryRun: true }),
     })
     current.filling = false
     if (current.stopped) return ""
@@ -121,33 +134,34 @@ export function createFlowRunner(options: FlowRunnerOptions) {
       return ""
     }
     if (result.filled < targets.length)
-      return `Filled ${result.filled} of ${count(targets.length, "cell")}`
-    return `Filled ${count(result.filled, "cell")}`
+      return `${current.dry ? "Previewed" : "Filled"} ${result.filled} of ${count(targets.length, "cell")}`
+    return `${current.dry ? "Previewed" : "Filled"} ${count(result.filled, "cell")}`
   }
 
   function flag(current: Session, rows: OpsRow[]): string {
-    const { columns } = getSheet()
+    const { columns } = sheetOf(current)
     let column = columns.find((item) => item.type === "boolean" && /flag/i.test(item.label))
     if (!column) {
       column = newColumn(columns, "Flagged", "boolean")
-      options.addColumns([column])
+      addColumns(current, [column])
     }
     let flagged = 0
     for (const row of rows) {
       const cell = { rowId: row.id, columnKey: column.key }
       const oldValue = row.cells[column.key] ?? ""
       if (oldValue === "true" || current.edited.has(cellKey(cell))) continue
-      options.write({ runId: current.id, ...cell, oldValue, newValue: "true" })
+      write(current, { runId: current.id, ...cell, oldValue, newValue: "true" })
       flagged++
     }
     return `Flagged ${count(flagged, "row")}`
   }
 
   function act(current: Session, node: WorkflowNode, rows: OpsRow[]): string | undefined {
-    const sheet = getSheet()
+    const sheet = sheetOf(current)
     if (node.operation === "flag") return flag(current, rows)
     if (node.operation === "export") {
       if (!rows.length) return "No rows to export"
+      if (current.dry) return `Dry run: would download ${count(rows.length, "row")}`
       options.download({ name: `${sheet.name} - ${node.label}`, columns: sheet.columns, rows })
       return `Downloaded ${count(rows.length, "row")}`
     }
@@ -167,7 +181,7 @@ export function createFlowRunner(options: FlowRunnerOptions) {
   async function execute(current: Session, node: WorkflowNode, rows: OpsRow[]): Promise<StepResult> {
     if (node.kind === "trigger" || node.kind === "filter") {
       const { condition } = node
-      if (condition && !getSheet().columns.some((column) => column.key === condition.columnKey))
+      if (condition && !sheetOf(current).columns.some((column) => column.key === condition.columnKey))
         throw new Error(`No column "${condition.columnKey}" in this sheet.`)
       return { rows: rows.filter((row) => matches(row, condition)) }
     }
@@ -188,7 +202,7 @@ export function createFlowRunner(options: FlowRunnerOptions) {
           .filter((edge) => edge.to === node.id)
           .flatMap((edge) => [...(outputs.get(edge.from) ?? [])])
       )
-      const all = getSheet().rows
+      const all = sheetOf(current).rows
       const input = node.kind === "trigger" ? all : all.filter((row) => upstream.has(row.id))
       const rowsIn = input.length
       setStep(node.id, { status: "active", rowsIn })
@@ -247,8 +261,11 @@ export function createFlowRunner(options: FlowRunnerOptions) {
   }
 
   return {
-    /** Runs a snapshot of the workflow. Returns false while a flow is already running. */
-    start(workflow: Workflow): boolean {
+    /**
+     * Runs a snapshot of the workflow. Returns false while a flow is already running.
+     * `runId` records the writes with an earlier run's, so they undo as one.
+     */
+    start(workflow: Workflow, { runId, dryRun = false }: { runId?: string; dryRun?: boolean } = {}): boolean {
       if (session) return false
       const order = runOrder(workflow)
       if (!order.length) {
@@ -257,7 +274,8 @@ export function createFlowRunner(options: FlowRunnerOptions) {
         return true
       }
       const current: Session = {
-        id: `flow-${Date.now().toString(36)}-${++runs}`,
+        id: runId ?? `flow-${Date.now().toString(36)}-${++runs}`,
+        dry: dryRun,
         paused: false,
         stopped: false,
         filling: false,

@@ -1,3 +1,5 @@
+import type { RunOptions } from "./settings-types.js"
+
 export type ColumnType = "text" | "number" | "currency" | "boolean"
 
 // Mirrors client/src/types/workspace.ts. Keep the two in sync by hand.
@@ -16,7 +18,7 @@ export interface CellUpdate {
   value: string
 }
 
-export interface AgentFillRequest {
+export interface AgentFillRequest extends RunOptions {
   prompt: string
   rows: OpsRow[]
   targetRowIds: string[]
@@ -25,7 +27,7 @@ export interface AgentFillRequest {
   columns?: { key: string; label: string; type: ColumnType }[]
 }
 
-export interface AgentTimelineRequest {
+export interface AgentTimelineRequest extends RunOptions {
   prompt: string
   /** The user's local date, YYYY-MM-DD. */
   today: string

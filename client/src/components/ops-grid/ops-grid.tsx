@@ -41,9 +41,10 @@ function toSelection(keys: string[], rows: OpsRow[], columns: OpsColumn[]): Grid
   return { cells, rowIds: rows.filter((row) => picked.has(row.id)).map((row) => row.id) }
 }
 
-function previously(value: string, type: OpsColumn["type"]) {
-  if (value === "") return "Was empty"
-  return `Was: ${type === "boolean" ? (value === "true" ? "Yes" : "No") : format(value, type)}`
+/** "Was: x" or "Was empty", with `word` for "Was". */
+function earlier(word: "Was" | "Now", value: string, type: OpsColumn["type"]) {
+  if (value === "") return `${word} empty`
+  return `${word}: ${type === "boolean" ? (value === "true" ? "Yes" : "No") : format(value, type)}`
 }
 
 interface DataCellProps {
@@ -52,15 +53,20 @@ interface DataCellProps {
   label: string
   /** Set while an agent change awaits review. */
   before?: string
+  /** Set while the cell shows a proposed value: what the sheet holds. */
+  now?: string
 }
 
 // Memoized so one agent write rerenders one cell; the parts follow grid state themselves.
-const DataCell = memo(function DataCell({ row, column, label, before }: DataCellProps) {
+const DataCell = memo(function DataCell({ row, column, label, before, now }: DataCellProps) {
   const key = cellKey(row.id, column.key)
   const value = row.cells[column.key] ?? ""
   const numeric = column.type === "number" || column.type === "currency"
   const shown = format(value, column.type)
-  const was = before === undefined ? undefined : previously(before, column.type)
+  const proposed = now === undefined ? undefined : `Preview. ${earlier("Now", now, column.type)}`
+  // A preview hides the review state underneath it.
+  const was = proposed || before === undefined ? undefined : earlier("Was", before, column.type)
+  const note = proposed ?? was
   return (
     <Parts.Cell
       value={key}
@@ -68,8 +74,9 @@ const DataCell = memo(function DataCell({ row, column, label, before }: DataCell
       column={column.key}
       className={`ops-cell ${numeric ? "justify-end tabular-nums" : ""}`}
       style={{ width: column.width }}
-      title={was}
+      title={note}
       data-pending={was ? "" : undefined}
+      data-preview={proposed ? "" : undefined}
     >
       {(state) =>
         state.editing ? (
@@ -91,11 +98,12 @@ const DataCell = memo(function DataCell({ row, column, label, before }: DataCell
                 <span aria-hidden="true" />
               </Parts.Toggle>
             ) : (
-              <span className="truncate" title={was ? undefined : shown || undefined}>
+              <span className="truncate" title={note ? undefined : shown || undefined}>
                 {shown}
               </span>
             )}
             {was && <span className="sr-only">, changed by agent. {was}</span>}
+            {proposed && <span className="sr-only">, {proposed}</span>}
           </>
         )
       }
@@ -104,7 +112,7 @@ const DataCell = memo(function DataCell({ row, column, label, before }: DataCell
 })
 
 export const OpsGrid = forwardRef<OpsGridHandle, OpsGridProps>(function OpsGrid(
-  { columns, rows, selection, onRowsChange, onSelectionChange, pending, className },
+  { columns, rows, selection, onRowsChange, onSelectionChange, pending, preview, className },
   ref
 ) {
   const selected = useSelectedKeys(selection)
@@ -203,6 +211,7 @@ export const OpsGrid = forwardRef<OpsGridHandle, OpsGridProps>(function OpsGrid(
                         column={column}
                         label={label}
                         before={pending?.get(`${row.id}:${column.key}`)}
+                        now={preview?.get(`${row.id}:${column.key}`)}
                       />
                     ))}
                   </Parts.Row>

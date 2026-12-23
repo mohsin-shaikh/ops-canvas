@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { batchRows, coerceCellValue, createOpenAIGenerate, describeProviderError } from "./openai.js"
+import { createLlmPool } from "./llm.js"
 import type { Generate } from "./generate.js"
 import type { AgentFillRequest, CellUpdate, OpsRow } from "./types.js"
 
@@ -85,7 +86,12 @@ beforeEach(() => {
 // ---- Helpers ------------------------------------------------------------------------
 
 function makeGenerate(model = "fake-model"): Generate {
-  return createOpenAIGenerate({ apiKey: "sk-test-SECRET123", baseURL, model, maxRetries: 0 })
+  return createOpenAIGenerate(testPool(model))
+}
+
+/** A pool whose OpenAI entry is the fake server's model. */
+function testPool(model: string, url = baseURL) {
+  return createLlmPool({ OPENAI_API_KEY: "sk-test-SECRET123", OPENAI_BASE_URL: url, OPENAI_MODEL: model }, { maxRetries: 0 })
 }
 
 async function collect(gen: AsyncIterable<CellUpdate>): Promise<CellUpdate[]> {
@@ -275,12 +281,7 @@ describe("createOpenAIGenerate", () => {
     await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve))
     const { port } = closed.address() as AddressInfo
     await new Promise<void>((resolve) => closed.close(() => resolve()))
-    const gen = createOpenAIGenerate({
-      apiKey: "sk-test-SECRET123",
-      baseURL: `http://127.0.0.1:${port}/v1`,
-      model: "fake-model",
-      maxRetries: 0,
-    })
+    const gen = createOpenAIGenerate(testPool("fake-model", `http://127.0.0.1:${port}/v1`))
     await expect(collect(gen(request({}), new AbortController().signal))).rejects.toThrow("Can't reach the AI provider")
   })
 
@@ -302,6 +303,21 @@ describe("createOpenAIGenerate", () => {
 
 describe("dropped connection", () => {
   it("says the reply was interrupted", () => {
-    expect(describeProviderError(new TypeError("terminated"), "m")).toContain("dropped before the reply finished")
+    const target = { keyEnv: "OPENAI_API_KEY", model: { id: "m", label: "m", provider: "openai" as const, available: true } }
+    expect(describeProviderError(new TypeError("terminated"), target)).toContain("dropped before the reply finished")
+  })
+})
+
+describe("batchRows with a chosen batch size", () => {
+  const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `r${i}`, cells: {} }))
+
+  it("uses the smaller of the batch size and the cell limit", () => {
+    expect(batchRows(rows(12), 2, 5).map((b) => b.length)).toEqual([5, 5, 2])
+    // 100 cells / 2 columns = 50 rows, so a 50 batch size changes nothing.
+    expect(batchRows(rows(60), 2, 50).map((b) => b.length)).toEqual([50, 10])
+  })
+
+  it("keeps the cell limit when no batch size is given", () => {
+    expect(batchRows(rows(60), 2).map((b) => b.length)).toEqual([50, 10])
   })
 })

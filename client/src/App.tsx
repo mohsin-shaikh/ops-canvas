@@ -14,13 +14,14 @@ import {
   ToastRegion,
   ToastTitle,
 } from "@ui-sdk/react/toast"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { ActionTimeline } from "./components/action-timeline/action-timeline"
 import { AgentBar, button, isAgentBarVisible } from "./components/agent-panel/agent-runner"
 import { AutomationCanvas } from "./components/automation-canvas/automation-canvas"
 import { CommandBar, type PaletteCommand } from "./components/command-palette/command-bar"
 import { OpsGrid } from "./components/ops-grid/ops-grid"
+import { SettingsPanel } from "./components/settings-panel/settings-panel"
 import { TemplatePicker } from "./components/template-picker/template-picker"
 import {
   createAgentRunner,
@@ -28,7 +29,9 @@ import {
   idleJob,
   isJobActive,
   selectionTargets,
+  type RunnerJob,
 } from "./lib/agent-actions"
+import { apiUrl } from "./lib/api"
 import { parsePaste } from "./lib/clipboard"
 import { downloadCsv, parseCsv } from "./lib/csv"
 import { createFlowRunner, idleFlow, isFlowActive } from "./lib/flow-runner"
@@ -44,10 +47,29 @@ import {
   undoLast,
   type HistoryState,
 } from "./lib/history"
+import {
+  dropPreviewed,
+  emptyPreview,
+  hasPreview,
+  previewedSheet,
+  previousValues,
+  propose,
+  type Preview,
+} from "./lib/preview"
 import { sampleSheet } from "./lib/sample-data"
 import { applyUpdates, localToday, readValue } from "./lib/schedule"
+import {
+  clampBatch,
+  describeUpdate,
+  fallbackModels,
+  fitModel,
+  loadSettings,
+  looksLikeSettings,
+  saveSettings,
+} from "./lib/settings"
 import { templates, type Template } from "./lib/templates"
 import { applyMutations, runOrder, starterFlow } from "./lib/workflow"
+import type { AgentSettings, ModelsResponse, SettingsUpdate } from "./types/settings"
 import type { Workflow, WorkflowMutation } from "./types/workflow"
 import type {
   CellChange,
@@ -77,6 +99,40 @@ const maxCanvasUndo = 100
 const undoMs = 8000
 
 const rowCount = (n: number) => `${n} ${n === 1 ? "row" : "rows"}`
+const changeCount = (n: number) => `${n} ${n === 1 ? "change" : "changes"}`
+
+/** Just longer than the panel's own highlight, so it has ended before `changed` empties. */
+const highlightMs = 1600
+const noFields: ReadonlySet<keyof AgentSettings> = new Set()
+
+/** What a failed job needs to be sent again, with the settings of the moment. */
+type Retry = { dry: boolean } & (
+  | { kind: "fill"; prompt: string; runId: string; targets: CellRef[] }
+  | { kind: "timeline"; prompt: string; targetRowIds: string[] }
+  | { kind: "workflow"; prompt: string; selected: string[] }
+  | { kind: "settings"; prompt: string }
+  | { kind: "flow"; runId: string }
+)
+
+/** The changes of one run, by cell. */
+interface Tally {
+  runId: string
+  approved: Set<string>
+  waiting: Set<string>
+}
+
+const tallyText = ({ approved, waiting }: Tally) =>
+  approved.size
+    ? `${approved.size} approved automatically${waiting.size ? `, ${waiting.size} waiting for review` : ""}`
+    : ""
+
+async function fetchModels(signal: AbortSignal): Promise<ModelsResponse> {
+  const response = await fetch(apiUrl("/api/models"), { signal })
+  const data = (await response.json()) as Partial<ModelsResponse>
+  if (!response.ok || !Array.isArray(data.models) || typeof data.defaultModel !== "string")
+    throw new Error("No model list.")
+  return data as ModelsResponse
+}
 
 interface CanvasEntry {
   /** The workflow before the change. */
@@ -102,9 +158,11 @@ export interface AppProps {
   stepMs?: number
   /** Time between the agent's changes to the canvas. */
   mutationMs?: number
+  /** Time between the agent's changes to the settings. */
+  settingMs?: number
 }
 
-export function App({ stepMs, mutationMs }: AppProps = {}) {
+export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   const [{ sheet, version }, setDocument] = useState({ sheet: sampleSheet, version: 0 })
   const [selection, setSelection] = useState(noSelection)
   const [view, setView] = useState<View>("grid")
@@ -122,7 +180,42 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
   const templateRef = useRef(template)
   templateRef.current = template
   const [toaster] = useState(() => createToaster())
+  const [settings, setSettings] = useState(loadSettings)
+  const settingsRef = useRef(settings)
+  /** The model the user chose, which outlasts a list that doesn't have it. */
+  const preferredModel = useRef(settings.model)
+  const [models, setModels] = useState({ list: fallbackModels, offline: false })
+  const offlineRef = useRef(false)
+  const modelRequest = useRef<AbortController | null>(null)
+  const [panelOpen, setPanelOpen] = useState(false)
+  const [changed, setChanged] = useState(noFields)
+  const changedTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const [preview, setPreview] = useState(emptyPreview)
+  const previewRef = useRef(preview)
+  /** When a dry run last added to the preview. */
+  const previewSeq = useRef(0)
+  /** Whether the run now writing cells approves low-risk changes. */
+  const autoApprove = useRef(false)
+  /** The model and batch size of the running flow. */
+  const flowOptions = useRef({ model: settings.model, batchSize: settings.batchSize })
+  const [tally, setTally] = useState<Tally | null>(null)
+  const tallyRef = useRef(tally)
+  /** The latest job or flow as sent, the retry on offer if it failed, and its toast. */
+  const attempt = useRef<Retry | null>(null)
+  const retryRef = useRef<Retry | null>(null)
+  const [retry, setRetry] = useState<Retry | null>(null)
+  const retryToast = useRef<string | null>(null)
+  const flowFailure = useRef<RunnerJob | null>(null)
+  const flowDry = useRef(false)
+  const modelsRef = useRef(models.list)
+  modelsRef.current = models.list
+  /** What the running settings command has changed so far. */
+  const applied = useRef<SettingsUpdate>({})
+  const sent = useRef(0)
+  /** The retry action as of the latest render; toasts and runners hold older closures. */
+  const retryNow = useRef(() => {})
   const gridRef = useRef<OpsGridHandle>(null)
+  const headerRef = useRef<HTMLElement>(null)
   const imports = useRef(0)
   // The sheet as of the latest write, which can be ahead of the last render.
   const sheetRef = useRef(sheet)
@@ -149,33 +242,53 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
       getRows: () => sheetRef.current.rows,
       applySchedule: (update) => commitRows([update]),
       onApply: recordRun,
+      preview: previewWrite,
       applyMutation,
       mutationDelayMs: mutationMs,
+      applySettings: agentSetting,
+      settingDelayMs: settingMs,
       onChange: (next) => {
         jobRef.current = next
         setJob(next)
+        // A flow's fills fail as part of the flow, which offers its own retry.
+        if (next.status === "error" && next.retryable && flow.runId() === null) offerFailed(next)
       },
     })
   )
   const [flow] = useState(() =>
     createFlowRunner({
       stepMs,
-      getSheet: () => sheetRef.current,
+      getSheet: (dryRun) => (dryRun ? shownSheet() : sheetRef.current),
       addColumns,
+      preview: {
+        addColumns: previewColumns,
+        write: ({ rowId, columnKey, newValue }) => previewWrite({ rowId, columnKey, value: newValue }),
+      },
       write: (change) => {
         commitRows([{ rowId: change.rowId, columnKey: change.columnKey, value: change.newValue }])
         recordRun(change)
       },
       async fill(request) {
-        if (!runner.start(request)) return { status: "error", filled: 0, error: "The agent is busy." }
-        const { status, filled, error } = await runner.finished()
+        if (!runner.start({ ...request, ...flowOptions.current }))
+          return { status: "error", filled: 0, error: "The agent is busy." }
+        const job = await runner.finished()
+        flowFailure.current = job.status === "error" && job.retryable ? job : null
+        const { status, filled, error } = job
         return { status: status === "done" || status === "error" ? status : "stopped", filled, error }
       },
       pauseFill: () => runner.pause(),
       resumeFill: () => runner.resume(),
       stopFill: () => runner.stop(),
       download: downloadCsv,
-      onChange: setFlowRun,
+      onChange: (next) => {
+        setFlowRun(next)
+        if (next.status === "error" && flowFailure.current && attempt.current?.kind === "flow") {
+          offerRetry(attempt.current, flowFailure.current.error ?? "The agent failed.")
+          flowFailure.current = null
+        }
+        const summary = tallyRef.current?.runId === lastFlowId.current && tallyText(tallyRef.current!)
+        if (next.status === "done" && summary) setNotice(summary)
+      },
     })
   )
   useEffect(
@@ -185,6 +298,50 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
     },
     [flow, runner]
   )
+
+  function loadModels() {
+    modelRequest.current?.abort()
+    const request = (modelRequest.current = new AbortController())
+    const apply = (list: ModelsResponse, offline: boolean) => {
+      if (request.signal.aborted) return
+      offlineRef.current = offline
+      setModels({ list, offline })
+      // Not saved: only what the user picks is.
+      const next = fitModel({ ...settingsRef.current, model: preferredModel.current }, list)
+      settingsRef.current = next
+      setSettings(next)
+    }
+    fetchModels(request.signal).then(
+      (list) => apply(list, false),
+      () => apply(fallbackModels, true)
+    )
+  }
+
+  useEffect(() => {
+    loadModels()
+    return () => {
+      modelRequest.current?.abort()
+      clearTimeout(changedTimer.current)
+    }
+    // Only touches refs and setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // The header wraps on narrow windows, and the settings panel starts right below it.
+  useEffect(() => {
+    const header = headerRef.current
+    if (!header) return
+    const observer = new ResizeObserver(() =>
+      document.documentElement.style.setProperty("--header-height", `${header.offsetHeight}px`)
+    )
+    observer.observe(header)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (panelOpen && offlineRef.current) loadModels()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelOpen])
 
   useEffect(() => {
     const refresh = () => setToday(localToday())
@@ -223,16 +380,116 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
     setDocument((current) => ({ ...current, sheet: next }))
   }
 
+  function changeSettings(update: SettingsUpdate) {
+    const next = { ...settingsRef.current, ...update }
+    if (update.model !== undefined) preferredModel.current = update.model
+    settingsRef.current = next
+    setSettings(next)
+    saveSettings(next)
+  }
+
+  /** One field from a typed command, lit up in the panel. */
+  function agentSetting(update: SettingsUpdate) {
+    const { model, batchSize } = update
+    if (model !== undefined && !modelsRef.current.models.some((item) => item.id === model)) return false
+    const fitted = batchSize === undefined ? update : { batchSize: clampBatch(batchSize) }
+    changeSettings(fitted)
+    Object.assign(applied.current, fitted)
+    setChanged((current) => new Set([...current, ...(Object.keys(update) as (keyof AgentSettings)[])]))
+    clearTimeout(changedTimer.current)
+    changedTimer.current = setTimeout(() => setChanged(noFields), highlightMs)
+    return true
+  }
+
+  function commitPreview(next: Preview) {
+    previewRef.current = next
+    setPreview(next)
+  }
+
+  const shownSheet = () => previewedSheet(sheetRef.current, previewRef.current)
+
+  function previewWrite(update: CellUpdate) {
+    previewSeq.current = ++clock.current
+    commitPreview(propose(sheetRef.current, previewRef.current, update))
+  }
+
+  function previewColumns(columns: OpsColumn[]) {
+    previewSeq.current = ++clock.current
+    const current = previewRef.current
+    commitPreview({ ...current, columns: [...current.columns, ...columns] })
+  }
+
+  function dropCells(updates: CellUpdate[]) {
+    const keys = new Set(updates.map((update) => historyKey(update.rowId, update.columnKey)))
+    commitPreview(
+      dropPreviewed(previewRef.current, (cell) => keys.has(historyKey(cell.rowId, cell.columnKey)))
+    )
+  }
+
+  function dropRetry() {
+    retryRef.current = null
+    setRetry(null)
+    if (retryToast.current) toaster.dismiss(retryToast.current)
+    retryToast.current = null
+  }
+
+  function offerRetry(next: Retry, error: string) {
+    dropRetry()
+    retryRef.current = next
+    setRetry(next)
+    retryToast.current = toaster(error, {
+      type: "error",
+      duration: Infinity,
+      action: { label: "Retry", onAction: () => retryNow.current() },
+    })
+  }
+
+  /** A job just failed in a way that sending it again could fix. */
+  function offerFailed({ error = "The agent failed.", remaining = [] }: RunnerJob) {
+    const sent = attempt.current
+    if (!sent) return
+    if (sent.kind !== "fill") return offerRetry(sent, error)
+    if (remaining.length) return offerRetry({ ...sent, targets: remaining }, error)
+    // Every cell was written before the failure: say so, with nothing to retry.
+    dropRetry()
+    retryToast.current = toaster(error, { type: "error" })
+  }
+
+  /** Keeps a retry only while what it would work on is still there. */
+  function trimRetry(change: (retry: Retry) => Retry | null) {
+    const current = retryRef.current
+    if (!current) return
+    const next = change(current)
+    if (next === current) return
+    if (!next) return dropRetry()
+    retryRef.current = next
+    setRetry(next)
+  }
+
+  /** A new run replaces the last one's retry and counts. */
+  function began(sent: Retry, approve = settingsRef.current.autoApprove) {
+    dropRetry()
+    attempt.current = sent
+    autoApprove.current = approve
+  }
+
   function commitRows(updates: CellUpdate[]) {
     const rows = applyUpdates(sheetRef.current.rows, updates)
     if (rows !== sheetRef.current.rows) commitSheet({ ...sheetRef.current, rows })
   }
 
   function addColumns(columns: OpsColumn[]) {
+    const added = columns.filter((c) => !sheetRef.current.columns.some((item) => item.key === c.key))
     // The grid must know a column before the agent writes into it.
-    flushSync(() =>
-      commitSheet({ ...sheetRef.current, columns: [...sheetRef.current.columns, ...columns] })
-    )
+    flushSync(() => {
+      commitSheet({ ...sheetRef.current, columns: [...sheetRef.current.columns, ...added] })
+      const current = previewRef.current
+      if (current.columns.length)
+        commitPreview({
+          ...current,
+          columns: current.columns.filter((c) => !added.some((item) => item.key === c.key)),
+        })
+    })
   }
 
   function commitHistory(next: HistoryState) {
@@ -242,12 +499,45 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
 
   function recordRun(change: CellChange) {
     runSeqs.current.set(change.runId, ++clock.current)
-    commitHistory(record(historyRef.current, change))
+    // A real write replaces whatever was proposed for the cell.
+    if (previewRef.current.cells.has(historyKey(change.rowId, change.columnKey))) {
+      dropCells([{ rowId: change.rowId, columnKey: change.columnKey, value: change.newValue }])
+    }
+    const column = sheetRef.current.columns.find((item) => item.key === change.columnKey)
+    // Only filling an empty text or yes/no cell is low risk.
+    const approved =
+      autoApprove.current &&
+      change.oldValue === "" &&
+      (column?.type === "text" || column?.type === "boolean")
+    commitHistory(record(historyRef.current, change, { approved }))
+
+    const last = tallyRef.current
+    const next =
+      last?.runId === change.runId
+        ? { runId: last.runId, approved: new Set(last.approved), waiting: new Set(last.waiting) }
+        : { runId: change.runId, approved: new Set<string>(), waiting: new Set<string>() }
+    const key = historyKey(change.rowId, change.columnKey)
+    if (pendingChanges(historyRef.current).has(key)) {
+      next.approved.delete(key)
+      next.waiting.add(key)
+    } else next.approved.add(key)
+    tallyRef.current = next
+    setTally(next)
   }
 
   function commitWorkflow(next: Workflow) {
     workflowRef.current = next
     setWorkflow(next)
+    trimRetry((current) => {
+      if (current.kind === "flow") return runOrder(next).length ? current : null
+      if (current.kind !== "workflow" || !current.selected.length) return current
+      const selected = current.selected.filter((id) => next.nodes.some((node) => node.id === id))
+      return selected.length === current.selected.length
+        ? current
+        : selected.length
+          ? { ...current, selected }
+          : null
+    })
     setCanvasSelection((selected) => {
       const kept = selected.filter((id) => next.nodes.some((node) => node.id === id))
       return kept.length === selected.length ? selected : kept
@@ -287,22 +577,55 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
       const row = byId.get(update.rowId)
       return row && readValue(row, update.columnKey) !== update.value
     })
+    const previewed = previewRef.current
+    const theirs = updates.filter(
+      (update) =>
+        changed.includes(update) || previewed.cells.has(historyKey(update.rowId, update.columnKey))
+    )
     let next = historyRef.current
-    for (const update of changed) {
+    for (const update of theirs) {
       runner.noteUserEdit(update)
       flow.noteUserEdit(update)
       next = noteUserEdit(next, update.rowId, update.columnKey)
     }
     commitHistory(next)
+    // Editing a proposed column makes it a real one.
+    const columns = previewed.columns.filter((column) =>
+      theirs.some((update) => update.columnKey === column.key)
+    )
+    if (columns.length) addColumns(columns)
+    dropCells(theirs)
     commitRows(changed)
+    const keys = new Set(theirs.map((update) => historyKey(update.rowId, update.columnKey)))
+    trimRetry((current) => {
+      if (current.kind !== "fill") return current
+      const targets = current.targets.filter((c) => !keys.has(historyKey(c.rowId, c.columnKey)))
+      if (targets.length === current.targets.length) return current
+      return targets.length ? { ...current, targets } : null
+    })
   }
 
   function approve() {
     const size = pendingChanges(historyRef.current).size
     if (!size) return
     commitHistory(approveAll(historyRef.current))
+    if (tallyRef.current?.waiting.size)
+      setTally((tallyRef.current = { ...tallyRef.current, waiting: new Set() }))
     setNotice(`Approved ${size} ${size === 1 ? "change" : "changes"}`)
   }
+
+  /** Drops the proposed changes, stopping a dry run that is still adding to them. */
+  function discard() {
+    if (flow.runId() !== null && flowDry.current) flow.stop()
+    if (jobRef.current.dry) runner.dismiss()
+    if (retryRef.current?.dry) dropRetry()
+    commitPreview(emptyPreview)
+    setNotice("Discarded the preview")
+    return true
+  }
+
+  /** Whether the preview is newer than any run on cells. */
+  const previewNewest = () => hasPreview(previewRef.current) && previewSeq.current > latestRunSeq()
 
   /** When the latest run on cells last did something; 0 when there is none. */
   function latestRunSeq() {
@@ -321,11 +644,14 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
     const running = flowing ?? runner.runId()
     if (running === null && !canUndo(historyRef.current)) return false
     flow.stop()
-    // A canvas command writes no cells, so it carries on.
-    const canvasJob = isJobActive(jobRef.current) && jobRef.current.kind === "workflow"
+    // A canvas or settings command writes no cells, so it carries on.
+    const canvasJob =
+      isJobActive(jobRef.current) &&
+      (jobRef.current.kind === "workflow" || jobRef.current.kind === "settings")
     if (!canvasJob) runner.stop()
     // A job that hasn't written yet is only stopped; earlier runs stay.
     if (running !== null && lastRunId(historyRef.current) !== running) {
+      dropRetry()
       runner.dismiss()
       setNotice(`Stopped the ${flowing ? "flow" : "agent"}. Nothing to undo`)
       return true
@@ -339,7 +665,10 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
     commitHistory(state)
     if (!updates.length && running === null) return false
     commitRows(updates)
-    if (!canvasJob) runner.dismiss()
+    if (!canvasJob) {
+      dropRetry()
+      runner.dismiss()
+    }
     // Its steps would still say what they changed.
     if (undone === lastFlowId.current) setFlowRun(idleFlow)
     setNotice(`Undid ${updates.length} ${updates.length === 1 ? "change" : "changes"}`)
@@ -349,7 +678,10 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
   function undoCanvas() {
     const entry = stackRef.current.at(-1)
     if (!entry) return false
-    if (jobRef.current.kind === "workflow") runner.dismiss()
+    if (jobRef.current.kind === "workflow") {
+      dropRetry()
+      runner.dismiss()
+    }
     commitStack(stackRef.current.slice(0, -1))
     commitWorkflow(entry.workflow)
     setNotice("Undid canvas change")
@@ -358,9 +690,10 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
 
   /** Cmd+Z: on the canvas tab, whichever of a canvas change and a run came last. */
   function undo() {
-    if (viewRef.current !== "automation") return undoRun()
+    const previewNext = previewNewest()
+    if (viewRef.current !== "automation") return previewNext ? discard() : undoRun()
     const canvas = stackRef.current.at(-1)?.seq ?? 0
-    const runs = latestRunSeq()
+    const runs = previewNext ? previewSeq.current : latestRunSeq()
     const asking = isJobActive(jobRef.current) && jobRef.current.kind === "workflow"
     // A command that hasn't changed anything yet is only stopped.
     if (asking && jobSeq.current > canvas && jobSeq.current > runs) {
@@ -369,7 +702,7 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
       return true
     }
     if (canvas > runs) return undoCanvas()
-    return undoRun() || undoCanvas()
+    return previewNext ? discard() : undoRun() || undoCanvas()
   }
 
   function stopRuns() {
@@ -381,7 +714,10 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
   function replaceSheet(next: Sheet, restore?: Snapshot, templateId: string | null = null) {
     stopRuns()
     runner.dismiss()
+    dropRetry()
     toaster.dismiss()
+    commitPreview(emptyPreview)
+    setTally((tallyRef.current = null))
     setFlowRun(idleFlow)
     lastFlowId.current = null
     commitHistory(restore?.history ?? emptyHistory)
@@ -433,6 +769,26 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
           next = noteUserEdit(next, id, column.key)
     commitHistory(next)
     commitSheet({ ...sheetRef.current, rows: rows.filter((row) => !ids.has(row.id)) })
+    commitPreview(dropPreviewed(previewRef.current, (cell) => ids.has(cell.rowId)))
+    trimRetry((current) => {
+      if (current.kind === "fill") {
+        const targets = current.targets.filter((cell) => !ids.has(cell.rowId))
+        return targets.length === current.targets.length
+          ? current
+          : targets.length
+            ? { ...current, targets }
+            : null
+      }
+      if (current.kind === "timeline") {
+        const targetRowIds = current.targetRowIds.filter((id) => !ids.has(id))
+        return targetRowIds.length === current.targetRowIds.length
+          ? current
+          : targetRowIds.length
+            ? { ...current, targetRowIds }
+            : null
+      }
+      return current
+    })
     setSelection((current) => ({
       rowIds: current.rowIds.filter((id) => !ids.has(id)),
       cells: current.cells.filter((cell) => !ids.has(cell.rowId)),
@@ -477,7 +833,13 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
     else loadSheet(paste.sheet, `Pasted ${rowCount(rows.length)} from clipboard as a new table`)
   }
 
-  const targets = selectionTargets(sheet, selection)
+  const shown = useMemo(() => previewedSheet(sheet, preview), [sheet, preview])
+  const previewNow = useMemo(() => previousValues(sheet, preview), [sheet, preview])
+  /** What a run started now would work on: a dry run sees the preview. */
+  const base = settings.dryRun ? shown : sheet
+  const targets = selectionTargets(base, selection).filter((cell) =>
+    base.columns.some((column) => column.key === cell.columnKey)
+  )
   const active = isJobActive(job)
   const pendingAgentCells = pendingChanges(history)
   const undoable = canUndo(history)
@@ -495,15 +857,27 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
   const barVisible =
     mode !== "fill" ||
     flowing ||
+    hasPreview(preview) ||
     isAgentBarVisible(job, targetCount) ||
     pendingAgentCells.size > 0 ||
     notice !== ""
   const canUndoCanvas = view === "automation" && canvasStack.length > 0
   const canvasUndoNext = canUndoCanvas && canvasStack.at(-1)!.seq > latestRunSeq()
+  const previewUndoNext =
+    hasPreview(preview) && previewSeq.current > latestRunSeq() && !canvasUndoNext
+  const previewLabel = preview.cells.size
+    ? `${preview.cells.size} previewed ${preview.cells.size === 1 ? "change" : "changes"}`
+    : preview.columns.length
+      ? `${preview.columns.length} previewed ${preview.columns.length === 1 ? "column" : "columns"}`
+      : ""
+  const approved =
+    job.status === "done" && !job.dry && tally && tally.runId === job.runId && job.runId !== lastFlowId.current
+      ? tallyText(tally)
+      : ""
   // Room for the floating bar, which is taller with its review row.
   const inset = !barVisible
     ? ""
-    : pendingAgentCells.size || undoable || canUndoCanvas || notice
+    : pendingAgentCells.size || undoable || canUndoCanvas || notice || previewLabel
       ? "pb-36"
       : "pb-24"
   const runDisabledReason = flowing
@@ -535,56 +909,147 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
     requestAnimationFrame(() => gridRef.current && action(gridRef.current))
   }
 
-  function runFlow() {
+  function runFlow(runId?: string, dry = settingsRef.current.dryRun) {
     if (flow.runId() !== null) return
     if (runDisabledReason) return setNotice(runDisabledReason)
     // A finished job's counter would read as part of this run.
     runner.dismiss()
     setNotice("")
     flowSeq.current = ++clock.current
-    flow.start(workflowRef.current)
+    const { model, batchSize, autoApprove } = settingsRef.current
+    flowOptions.current = { model, batchSize }
+    flowDry.current = dry
+    flowFailure.current = null
+    began({ kind: "flow", runId: "", dry }, autoApprove)
+    flow.start(workflowRef.current, { runId, dryRun: dry })
     lastFlowId.current = flow.runId()
+    // Nothing has been written yet: the first step is only just under way.
+    if (lastFlowId.current) attempt.current = { kind: "flow", runId: lastFlowId.current, dry }
   }
 
-  function run(prompt: string, cells: CellRef[]) {
+  /** The sheet a run sends and checks against. */
+  const runSheet = (dry: boolean) => (dry ? shownSheet() : sheetRef.current)
+
+  function run(prompt: string, cells: CellRef[], dry = settingsRef.current.dryRun, runId?: string) {
     if (flow.runId() !== null) return
+    const { rows, columns } = runSheet(dry)
+    const { model, batchSize } = settingsRef.current
+    const id = runId ?? `run-${Date.now().toString(36)}-${++sent.current}`
+    const started = runner.start({ prompt, rows, columns, targets: cells, runId: id, model, batchSize, dryRun: dry })
+    if (!started) return
     jobSeq.current = ++clock.current
-    const { rows, columns } = sheetRef.current
-    runner.start({ prompt, rows, columns, targets: cells })
+    began({ kind: "fill", prompt, runId: id, targets: cells, dry })
   }
 
-  function runTimeline(prompt: string) {
+  function runTimeline(prompt: string, only?: string[], dry = settingsRef.current.dryRun) {
     if (flow.runId() !== null) return
+    const { rows, columns } = runSheet(dry)
+    const { model, batchSize } = settingsRef.current
+    const targetRowIds =
+      only ?? (timelineSelection.length ? timelineSelection : rows.map((row) => row.id))
+    const started = runner.startTimeline({ prompt, rows, columns, today, targetRowIds, model, batchSize, dryRun: dry })
+    if (!started) return
     jobSeq.current = ++clock.current
-    const rows = sheetRef.current.rows
-    runner.startTimeline({
-      prompt,
-      rows,
-      columns: sheet.columns,
-      today,
-      targetRowIds: timelineSelection.length ? timelineSelection : rows.map((row) => row.id),
-    })
+    began({ kind: "timeline", prompt, targetRowIds, dry })
   }
 
-  function runWorkflow(prompt: string) {
+  function runWorkflow(prompt: string, selected = canvasSelection) {
     if (flow.runId() !== null) return
-    jobSeq.current = ++clock.current
-    runner.startWorkflow({
+    const { model, batchSize } = settingsRef.current
+    const started = runner.startWorkflow({
       prompt,
       workflow: workflowRef.current,
-      selectedNodeIds: canvasSelection,
+      selectedNodeIds: selected,
       columns: sheetRef.current.columns.map(({ key, label, type }) => ({ key, label, type })),
+      model,
+      batchSize,
     })
+    if (!started) return
+    jobSeq.current = ++clock.current
+    began({ kind: "workflow", prompt, selected, dry: false })
+  }
+
+  /** The panel focuses itself as it opens; a typed command keeps focus where it was. */
+  function openPanelBeside() {
+    const field = document.activeElement
+    if (field instanceof HTMLElement && !field.closest(".settings-panel")) {
+      const back = (event: FocusEvent) => {
+        if ((event.target as Element).closest(".settings-panel")) field.focus()
+      }
+      document.addEventListener("focusin", back)
+      setTimeout(() => document.removeEventListener("focusin", back), 200)
+    }
+    setPanelOpen(true)
+  }
+
+  function runSettings(prompt: string) {
+    if (flow.runId() !== null) return
+    applied.current = {}
+    if (!runner.startSettings({ prompt, settings: settingsRef.current })) return
+    began({ kind: "settings", prompt, dry: false })
+    setNotice("")
+    openPanelBeside()
+    void runner.finished().then(({ status, note }) => {
+      if (status === "done" && !note) setNotice(describeUpdate(applied.current, modelsRef.current.models))
+    })
+  }
+
+  function runRetry() {
+    const again = retryRef.current
+    if (!again) return
+    dropRetry()
+    if (again.kind === "fill" || again.kind === "timeline") {
+      const { rows, columns } = runSheet(again.dry)
+      const ids = new Set(rows.map((row) => row.id))
+      if (again.kind === "timeline") {
+        const left = again.targetRowIds.filter((id) => ids.has(id))
+        if (left.length) runTimeline(again.prompt, left, again.dry)
+        return
+      }
+      const keys = new Set(columns.map((column) => column.key))
+      const left = again.targets.filter((cell) => ids.has(cell.rowId) && keys.has(cell.columnKey))
+      run(again.prompt, left, again.dry, again.runId)
+    }
+    else if (again.kind === "workflow") runWorkflow(again.prompt, again.selected)
+    else if (again.kind === "settings") runSettings(again.prompt)
+    else runFlow(again.runId, again.dry)
+  }
+
+  retryNow.current = runRetry
+
+  /** Writes the preview into the sheet as one run. */
+  function applyPreview() {
+    if (flow.runId() !== null || isJobActive(jobRef.current)) return
+    const { cells, columns } = previewRef.current
+    commitPreview(emptyPreview)
+    addColumns(columns)
+    dropRetry()
+    runner.dismiss()
+    autoApprove.current = settingsRef.current.autoApprove
+    const runId = `apply-${Date.now().toString(36)}-${++sent.current}`
+    const byId = new Map(sheetRef.current.rows.map((row) => [row.id, row]))
+    const changes = [...cells.values()].flatMap(({ rowId, columnKey, value }) => {
+      const row = byId.get(rowId)
+      const oldValue = row && readValue(row, columnKey)
+      return oldValue === undefined || oldValue === value
+        ? []
+        : [{ runId, rowId, columnKey, oldValue, newValue: value }]
+    })
+    commitRows(changes.map(({ rowId, columnKey, newValue }) => ({ rowId, columnKey, value: newValue })))
+    for (const change of changes) recordRun(change)
+    const summary = tallyRef.current?.runId === runId ? tallyText(tallyRef.current) : ""
+    setNotice(`Applied ${changeCount(changes.length)}${summary && `, ${summary}`}`)
   }
 
   function ask(prompt: string) {
+    if (looksLikeSettings(prompt)) return runSettings(prompt)
     if (view === "timeline") return runTimeline(prompt)
     if (view === "automation") return runWorkflow(prompt)
     if (targets.length) {
       setView("grid")
       return run(prompt, targets)
     }
-    const empty = emptyCells(sheet)
+    const empty = emptyCells(base)
     if (!empty.length) {
       setImportError("Select the cells to fill first. There are no empty cells.")
       return
@@ -605,13 +1070,20 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
     {
       id: "select-empty",
       label: "Select all empty cells",
-      run: () => inGrid((grid) => grid.select(emptyCells(sheet))),
+      run: () => inGrid((grid) => grid.select(emptyCells(base))),
     },
     {
       id: "clear",
       label: "Clear selection",
       run: () => (view === "timeline" ? setTimelineSelection([]) : gridRef.current?.clearSelection()),
     },
+    { id: "settings", label: "Agent settings", keywords: "model batch dry run auto-approve", run: () => setPanelOpen(true) },
+    ...(hasPreview(preview) && !active && !flowing
+      ? [
+          { id: "apply-preview", label: "Apply preview", keywords: "dry run", run: applyPreview },
+          { id: "discard-preview", label: "Discard preview", keywords: "dry run", run: () => void discard() },
+        ]
+      : []),
     ...(pendingAgentCells.size
       ? [{ id: "approve", label: "Approve all changes", keywords: "accept review", run: approve }]
       : []),
@@ -661,7 +1133,7 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
 
   return (
     <Tabs value={view} onValueChange={(next) => next && setView(next as View)} className="flex h-full flex-col">
-      <header className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-surface px-3 py-2">
+      <header ref={headerRef} className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-surface px-3 py-2">
         <h1 className="text-sm font-semibold">OpsCanvas</h1>
         <span className="max-w-48 truncate text-muted" title={sheet.name}>
           {sheet.name}
@@ -711,6 +1183,9 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
           <Button className={button} onClick={() => downloadCsv(sheet)}>
             Export CSV
           </Button>
+          <Button className={button} aria-expanded={panelOpen} onClick={() => setPanelOpen(!panelOpen)}>
+            Settings
+          </Button>
         </div>
       </header>
 
@@ -730,11 +1205,12 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
               key={version}
               ref={gridRef}
               className="h-full"
-              columns={sheet.columns}
-              rows={sheet.rows}
+              columns={shown.columns}
+              rows={shown.rows}
               selection={selection}
               onSelectionChange={setSelection}
               pending={pendingAgentCells}
+              preview={previewNow}
               // Apply the one change: the grid's rows can lag behind a schedule write.
               onRowsChange={(_rows, update, source) =>
                 source === "user" ? userEdit([update]) : commitRows([update])
@@ -747,13 +1223,14 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
             <ActionTimeline
               key={version}
               className="h-full"
-              columns={sheet.columns}
-              rows={sheet.rows}
+              columns={shown.columns}
+              rows={shown.rows}
               today={today}
               selection={timelineSelection}
               onSelectionChange={setTimelineSelection}
               onChange={userEdit}
               pending={pendingAgentCells}
+              preview={previewNow}
             />
           </div>
         </TabsPanel>
@@ -769,7 +1246,7 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
               onChange={(next) => changeWorkflow(next)}
               run={flowRun}
               runDisabledReason={runDisabledReason}
-              onRun={runFlow}
+              onRun={() => runFlow()}
               onPause={flow.pause}
               onResume={flow.resume}
               onStop={flow.stop}
@@ -785,6 +1262,14 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
           pendingCount={pendingAgentCells.size}
           canUndo={undoable}
           notice={notice}
+          approved={approved}
+          preview={previewLabel}
+          previewUndoNext={previewUndoNext}
+          dryRun={settings.dryRun}
+          canRetry={retry !== null && job.status === "error"}
+          onRetry={runRetry}
+          onApply={applyPreview}
+          onDiscard={() => void discard()}
           flow={flowRun}
           showFlow={view !== "automation"}
           canUndoCanvas={canUndoCanvas}
@@ -796,7 +1281,9 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
           onApproveAll={approve}
           onUndo={() => void undoRun()}
           onRun={(prompt) =>
-            mode === "timeline"
+            looksLikeSettings(prompt)
+              ? runSettings(prompt)
+              : mode === "timeline"
               ? runTimeline(prompt)
               : mode === "workflow"
                 ? runWorkflow(prompt)
@@ -805,9 +1292,22 @@ export function App({ stepMs, mutationMs }: AppProps = {}) {
           onPause={runner.pause}
           onResume={runner.resume}
           onStop={runner.stop}
-          onDismiss={runner.dismiss}
+          onDismiss={() => {
+            dropRetry()
+            runner.dismiss()
+          }}
         />
       </main>
+
+      <SettingsPanel
+        open={panelOpen}
+        onOpenChange={setPanelOpen}
+        settings={settings}
+        onChange={changeSettings}
+        models={models.list}
+        changed={changed}
+        offline={models.offline}
+      />
 
       {/* Bottom left, clear of the agent bar, the header menus and the zoom buttons. */}
       <ToastRegion toaster={toaster} side="bottom" align="start" className="toasts">

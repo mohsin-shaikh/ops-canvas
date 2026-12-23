@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { createOpenAITimelineGenerate } from "./timeline-openai.js"
+import { createLlmPool } from "./llm.js"
 import { cleanTimelineUpdates, type GenerateTimeline } from "./timeline.js"
 import type { AgentTimelineRequest, TimelineUpdate } from "./types.js"
 
@@ -75,7 +76,7 @@ beforeEach(() => {
 const TODAY = "2026-12-23" // Wednesday
 
 function makeGenerate(model = "fake-model"): GenerateTimeline {
-  return createOpenAITimelineGenerate({ apiKey: "sk-test-SECRET123", baseURL, model, maxRetries: 0 })
+  return createOpenAITimelineGenerate(createLlmPool({ OPENAI_API_KEY: "sk-test-SECRET123", OPENAI_BASE_URL: baseURL, OPENAI_MODEL: model }, { maxRetries: 0 }))
 }
 
 function rowsOf(n: number): AgentTimelineRequest["rows"] {
@@ -239,5 +240,15 @@ describe("createOpenAITimelineGenerate: errors", () => {
     controller.abort()
     expect(await makeGenerate()(request(), controller.signal)).toEqual([])
     expect(requests).toHaveLength(0)
+  })
+})
+
+describe("createOpenAITimelineGenerate: batch size", () => {
+  it("sends the chosen number of rows per completion", async () => {
+    const rows = rowsOf(12)
+    await makeGenerate()(request({ rows, targetRowIds: rows.map((r) => r.id), batchSize: 5 }), signal())
+    expect(requests).toHaveLength(3)
+    const counts = [0, 1, 2].map((i) => [...userMessage(i).matchAll(/^\{"id":/gm)].length)
+    expect(counts).toEqual([5, 5, 2])
   })
 })

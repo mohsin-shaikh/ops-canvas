@@ -34,6 +34,13 @@
   box-shadow: inset 3px 0 0 #5b3fc4;
 }
 .ops-cell[data-pending][data-selected] { background-color: #e0d9fb; }
+/* A dry run's proposed value: dashed and amber, nothing like the review indigo. */
+.ops-cell[data-preview] {
+  background-color: var(--color-agent);
+  outline: 1px dashed #8a5a00;
+  outline-offset: -3px;
+}
+.ops-cell[data-preview][data-selected] { background-color: color-mix(in srgb, var(--color-agent), var(--color-accent-soft)); }
 .ops-cell:focus-visible, .ops-cell:focus {
   outline: 2px solid var(--color-ink);
   outline-offset: -2px;

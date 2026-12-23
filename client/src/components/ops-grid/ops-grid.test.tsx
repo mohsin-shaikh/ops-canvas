@@ -322,3 +322,28 @@ describe("OpsGrid", () => {
     expect(picked(log)).toEqual(["n1:a"])
   })
 })
+
+it("marks a previewed cell apart from review, and edits from the proposed value", async () => {
+  const [row] = sampleSheet.rows
+  const column = sampleSheet.columns[0]!
+  const key = `${row!.id}:${column.key}`
+  const changes: string[] = []
+  render(
+    <OpsGrid
+      columns={sampleSheet.columns}
+      rows={[{ ...row!, cells: { ...row!.cells, [column.key]: "Proposed" } }]}
+      selection={{ rowIds: [], cells: [] }}
+      onRowsChange={(_rows, update) => changes.push(update.value)}
+      onSelectionChange={() => {}}
+      pending={new Map([[key, "older"]])}
+      preview={new Map([[key, ""]])}
+    />
+  )
+  const cell = screen.getByTitle("Preview. Now empty")
+  expect(cell.hasAttribute("data-preview")).toBe(true)
+  expect(cell.hasAttribute("data-pending")).toBe(false)
+  expect(cell.textContent).toBe("Proposed, Preview. Now empty")
+  const user = userEvent.setup()
+  await user.dblClick(cell)
+  expect(document.querySelector<HTMLInputElement>("input.ops-input")!.value).toBe("Proposed")
+})

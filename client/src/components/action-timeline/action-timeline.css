@@ -49,6 +49,7 @@
 .tl-legend [data-kind="late"]::before { border-color: #b4372d; background: #fdecea; }
 .tl-legend [data-kind="high"]::before { border-color: #8a5a00; background: #fff4d6; }
 .tl-legend [data-kind="pending"]::before { border-color: #5b3fc4; border-left-width: 3px; background: #f2eeff; }
+.tl-legend [data-kind="preview"]::before { border: 1px dashed #8a5a00; background: var(--color-agent); }
 
 .tl-grid {
   display: grid;
@@ -130,6 +131,7 @@
 .tl-block[data-high] { background: #fff4d6; border-color: #8a5a00; }
 .tl-block[data-late] { background: #fdecea; border-color: #b4372d; }
 .tl-block[data-pending] { background: #f2eeff; border-left: 4px solid #5b3fc4; }
+.tl-block[data-preview] { background: var(--color-agent); border: 1px dashed #8a5a00; }
 .tl-block[aria-selected="true"]:not([data-pending]) { border-color: var(--color-accent); }
 .tl-block[aria-selected="true"] { box-shadow: 0 0 0 1px var(--color-accent); }
 .tl-block:focus-visible, .tl-block:focus { outline: 2px solid var(--color-ink); outline-offset: 1px; z-index: 1; }

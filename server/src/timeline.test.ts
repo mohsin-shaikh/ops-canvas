@@ -281,12 +281,12 @@ describe("POST /api/agent-timeline", () => {
   it("maps a provider failure to 502 with a readable message", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {})
     const generate: GenerateTimeline = async () => {
-      throw new Error("The AI provider rejected the API key. Check OPENAI_API_KEY in server/.env.")
+      throw new Error("The AI provider rejected the API key. Check OPENAI_API_KEY on the server.")
     }
     const res = await post(validBody(), generate)
     expect(res.status).toBe(502)
     expect(await res.json()).toEqual({
-      error: "Agent timeline failed: The AI provider rejected the API key. Check OPENAI_API_KEY in server/.env.",
+      error: "Agent timeline failed: The AI provider rejected the API key. Check OPENAI_API_KEY on the server.",
     })
   })
 

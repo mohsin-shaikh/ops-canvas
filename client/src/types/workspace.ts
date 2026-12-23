@@ -55,6 +55,8 @@ export interface OpsGridProps {
   onSelectionChange(selection: GridSelection): void
   /** Agent changes awaiting review: `${rowId}:${columnKey}` -> the value before them. */
   pending?: ReadonlyMap<string, string>
+  /** Cells showing a dry run's proposed value: `${rowId}:${columnKey}` -> what the sheet holds. */
+  preview?: ReadonlyMap<string, string>
   className?: string
 }
 
@@ -93,6 +95,8 @@ export interface ActionTimelineProps {
   /** User edits. A drag that changes day and lane arrives as one call. */
   onChange(updates: CellUpdate[]): void
   pending?: ReadonlyMap<string, string>
+  /** As on the grid. */
+  preview?: ReadonlyMap<string, string>
   className?: string
 }
 

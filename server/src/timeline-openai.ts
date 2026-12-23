@@ -1,13 +1,13 @@
 import { WEEKDAYS, weekdayOf, workingDaysFrom } from "./dates.js"
-import { describeProviderError, logProviderError, createOpenAIClient, type OpenAIGenerateOptions } from "./openai.js"
+import { describeProviderError, logProviderError } from "./openai.js"
+import type { LlmPool } from "./llm.js"
 import { NdjsonParser } from "./ndjson.js"
 import { laneKeyOf, type GenerateTimeline } from "./timeline.js"
 import type { AgentTimelineRequest, OpsRow, TimelineUpdate } from "./types.js"
 
-/** Rows per completion. Batches run one after another. */
+/** Rows per completion when the user hasn't chosen a batch size. Batches run one after another. */
 const ROWS_PER_BATCH = 100
 const WORKING_DAYS_LISTED = 10
-const TEMPERATURE = 0.2
 
 const SYSTEM_PROMPT = `You are a scheduling agent working inside an operations spreadsheet.
 You receive a schedule instruction, today's date, and a batch of rows. Work out which rows the instruction applies to and what each one should change.
@@ -59,10 +59,9 @@ function chunk<T>(items: T[], size: number): T[][] {
  * LLM timeline generator. Returns the raw parsed lines; cleanTimelineUpdates
  * in the route validates every field before anything is applied.
  */
-export function createOpenAITimelineGenerate(options: OpenAIGenerateOptions): GenerateTimeline {
-  const client = createOpenAIClient(options)
-
+export function createOpenAITimelineGenerate(pool: LlmPool): GenerateTimeline {
   return async (req, signal) => {
+    const target = pool.target(req.model)
     const targets = new Set(req.targetRowIds)
     const targetRows = req.rows.filter((row) => targets.has(row.id))
     const lane = laneKeyOf(req)
@@ -70,16 +69,16 @@ export function createOpenAITimelineGenerate(options: OpenAIGenerateOptions): Ge
     let sawText = false
     let validLines = 0
 
-    for (const batch of chunk(targetRows, ROWS_PER_BATCH)) {
+    for (const batch of chunk(targetRows, req.batchSize ?? ROWS_PER_BATCH)) {
       if (signal.aborted) return []
 
       let content = ""
       let finishReason: string | null | undefined
       try {
-        const completion = await client.chat.completions.create(
+        const completion = await target.client.chat.completions.create(
           {
-            model: options.model,
-            temperature: TEMPERATURE,
+            model: target.model.id,
+            ...target.params,
             messages: [
               { role: "system", content: SYSTEM_PROMPT },
               { role: "user", content: buildUserMessage(req, batch, lane) },
@@ -92,8 +91,8 @@ export function createOpenAITimelineGenerate(options: OpenAIGenerateOptions): Ge
         finishReason = choice?.finish_reason
       } catch (err) {
         if (signal.aborted) return []
-        logProviderError(err)
-        throw new Error(describeProviderError(err, options.model))
+        logProviderError(err, target.model.provider)
+        throw new Error(describeProviderError(err, target))
       }
 
       if (finishReason === "length") {

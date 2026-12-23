@@ -12,11 +12,11 @@
   "dependencies": {
     "@hono/node-server": "^2.1.13",
     "hono": "^5.0.5",
-    "openai": "^7.82.1"
+    "openai": "^7.82.1",
+    "tsx": "^4.23.16"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "tsx": "^4.23.16",
     "vitest": "^5.1.2"
   }
 }

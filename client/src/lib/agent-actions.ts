@@ -1,3 +1,9 @@
+import type {
+  AgentSettings,
+  AgentSettingsRequest,
+  RunOptions,
+  SettingsUpdate,
+} from "../types/settings"
 import type { AgentWorkflowRequest, WorkflowMutation } from "../types/workflow"
 import type {
   AgentFillRequest,
@@ -12,6 +18,7 @@ import type {
   Sheet,
   TimelineUpdate,
 } from "../types/workspace"
+import { apiUrl, statusMessage, unreachableMessage } from "./api"
 import {
   SCHEDULE_DATE,
   SCHEDULE_HOURS,
@@ -22,7 +29,9 @@ import {
 } from "./schedule"
 import { parseSse } from "./sse"
 
-export type JobKind = "fill" | "timeline" | "workflow"
+/** The kinds that work on a tab's own content. */
+export type ViewKind = "fill" | "timeline" | "workflow"
+export type JobKind = ViewKind | "settings"
 
 export interface RunnerJob extends AgentJob {
   kind: JobKind
@@ -32,6 +41,14 @@ export interface RunnerJob extends AgentJob {
   skipped: number
   /** Targets the agent finished without giving a value. */
   missing: number
+  /** The id a fill or timeline job records its writes under. */
+  runId?: string
+  /** A dry run: its changes are only previewed. */
+  dry?: boolean
+  /** A failed job that may well work if sent again. */
+  retryable?: boolean
+  /** A failed fill's targets that were neither written nor edited by the user. */
+  remaining?: CellRef[]
 }
 
 export const idleJob: RunnerJob = {
@@ -86,7 +103,6 @@ function normalize(value: string, type: ColumnType): string | undefined {
   return plain && Number.isFinite(Number(plain)) ? plain : value
 }
 
-const unreachable = "Can't reach the agent server. Check that it's running on port 8787."
 const unexpected = "The agent server sent an unexpected response."
 const cutOff = "The agent's reply was cut off."
 const noMatch = "No blocks matched that instruction."
@@ -94,28 +110,69 @@ const noChange = "Nothing on the canvas changed"
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
+/** Why a request failed, and whether sending it again could help. */
+class RequestError extends Error {
+  constructor(
+    text: string,
+    readonly retryable = true
+  ) {
+    super(text)
+  }
+}
+
+const retryable = (error: unknown) => error instanceof RequestError && error.retryable
+
+function runOptions({ model, batchSize }: RunOptions): RunOptions {
+  return { ...(model && { model }), ...(batchSize && { batchSize }) }
+}
+
 async function post(
-  url: string,
-  body: AgentFillRequest | AgentTimelineRequest | AgentWorkflowRequest,
+  path: string,
+  body: AgentFillRequest | AgentTimelineRequest | AgentWorkflowRequest | AgentSettingsRequest,
   signal: AbortSignal
 ) {
   let response: Response
   try {
-    response = await fetch(url, {
+    response = await fetch(apiUrl(path), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
       signal,
     })
   } catch {
-    throw new Error(unreachable)
+    throw new RequestError(unreachableMessage())
   }
   if (response.ok) return response
+  const { status } = response
   const data: unknown = await response.json().catch(() => undefined)
   const error = (data as { error?: unknown } | undefined)?.error
-  if (typeof error === "string" && error) throw new Error(error)
-  // The dev proxy answers with a bare 5xx when nothing is listening behind it.
-  throw new Error(`Agent server error (${response.status}). Check that it's running on port 8787.`)
+  let text = typeof error === "string" && error ? error : statusMessage(status)
+  const wait = status === 429 ? Number(response.headers.get("retry-after")) : 0
+  // The server's own message may already say how long.
+  if (wait > 0 && !/\d+ seconds?\b/.test(text)) {
+    const seconds = Math.ceil(wait)
+    text = `${text.replace(/\.?$/, ".")} Try again in ${seconds} ${seconds === 1 ? "second" : "seconds"}.`
+  }
+  throw new RequestError(text, status >= 500 || status === 408 || status === 429)
+}
+
+const settingsFields = {
+  model: "string",
+  batchSize: "number",
+  autoApprove: "boolean",
+  dryRun: "boolean",
+} as const
+
+/** The fields of a reply that are settings, one update each; undefined when it isn't a reply. */
+function settingsUpdates(data: unknown): SettingsUpdate[] | undefined {
+  if (!isObject(data)) return
+  const updates: SettingsUpdate[] = []
+  for (const [key, value] of Object.entries(data)) {
+    if (!(key in settingsFields)) continue
+    if (typeof value !== settingsFields[key as keyof AgentSettings]) return
+    updates.push({ [key]: value })
+  }
+  return updates
 }
 
 function isTimelineUpdate(value: unknown): value is TimelineUpdate {
@@ -177,6 +234,12 @@ export interface AgentRunnerOptions {
   getRows(): Sheet["rows"]
   /** Writes a schedule key; cells go through the grid. */
   applySchedule?(update: CellUpdate): void
+  /** Takes a dry run's writes, which touch neither the grid nor the history. */
+  preview?(update: CellUpdate): void
+  /** Changes one setting; false when it couldn't. */
+  applySettings?(update: SettingsUpdate): boolean
+  /** Between settings, so each one can be seen. */
+  settingDelayMs?: number
   /** One call per value the agent actually changed. */
   onApply?(change: CellChange): void
   onChange(job: RunnerJob): void
@@ -194,6 +257,10 @@ export interface AgentStart {
   targets: CellRef[]
   /** Records the writes under this id, so several jobs can undo as one. */
   runId?: string
+  model?: string
+  batchSize?: number
+  /** `rows` and `columns` are then the sheet as previewed. */
+  dryRun?: boolean
 }
 
 export interface TimelineStart {
@@ -202,15 +269,22 @@ export interface TimelineStart {
   columns: Sheet["columns"]
   today: string
   targetRowIds: string[]
+  model?: string
+  batchSize?: number
+  dryRun?: boolean
 }
 
-export type WorkflowStart = AgentWorkflowRequest
+export type WorkflowStart = AgentWorkflowRequest & RunOptions
 
 interface Run {
   id: string
   /** Carries on after a pause. */
   advance(): void
-  mutations: WorkflowMutation[]
+  /** Canvas or settings changes still to make; each says whether it changed anything. */
+  changes: (() => boolean)[]
+  /** Between those changes. */
+  gap: number
+  dry: boolean
   /** Keys the user edited since the job started. */
   edited: Set<string>
   abort: AbortController
@@ -235,6 +309,7 @@ let runs = 0
 
 export function createAgentRunner(options: AgentRunnerOptions) {
   const { getGrid, getRows, onChange, delayMs = 180, mutationDelayMs = 400 } = options
+  const { settingDelayMs = 450 } = options
   let waiting: ((job: RunnerJob) => void)[] = []
   let job = idleJob
   let run: Run | null = null
@@ -256,7 +331,23 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     for (const resolve of done) resolve(job)
   }
 
-  function write(runId: string, update: CellUpdate) {
+  function fail(current: Run, error: string, again: boolean) {
+    end({
+      status: "error",
+      error,
+      retryable: again,
+      remaining: [...current.pending].map((key) => {
+        const [rowId, columnKey] = JSON.parse(key) as [string, string]
+        return { rowId, columnKey }
+      }),
+    })
+  }
+
+  function write({ id: runId, dry }: Run, update: CellUpdate) {
+    if (dry) {
+      if (!options.preview) throw new Error("The preview isn't available.")
+      return options.preview(update)
+    }
     const { rowId, columnKey } = update
     const read = () => {
       const row = getRows().find((item) => item.id === rowId)
@@ -284,7 +375,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       current.peak = 0
       const { outcome } = current
       if (!outcome) return
-      if (outcome.error) return end({ status: "error", error: outcome.error })
+      if (outcome.error) return fail(current, outcome.error, true)
       return end({ status: "done", missing: pending.size })
     }
     if (current.paused || current.timer !== undefined) return
@@ -301,9 +392,9 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     const delay = Math.min(delayMs, maxBacklogMs / current.peak)
     const update = queue.shift()!
     try {
-      write(current.id, update)
+      write(current, update)
     } catch (error) {
-      return end({ status: "error", error: message(error) })
+      return fail(current, message(error), false)
     }
     pending.delete(cellKey(update))
     current.nextAt = Date.now() + delay
@@ -327,7 +418,8 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     pump(current)
   }
 
-  async function load(current: Run, { prompt, rows, columns, targets }: AgentStart) {
+  async function load(current: Run, args: AgentStart) {
+    const { prompt, rows, columns, targets } = args
     const rowIds = [...new Set(targets.map((cell) => cell.rowId))]
     const wanted = new Set(rowIds)
     const columnKeys = [...new Set(targets.map((cell) => cell.columnKey))]
@@ -336,6 +428,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       const response = await post(
         "/api/agent-fill",
         {
+          ...runOptions(args),
           prompt,
           rows: rows.filter((row) => wanted.has(row.id)),
           targetRowIds: rowIds,
@@ -347,11 +440,11 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         current.abort.signal
       )
       if (!response.body || !response.headers.get("content-type")?.startsWith("text/event-stream"))
-        throw new Error(unexpected)
+        throw new RequestError(unexpected)
       body = response.body
     } catch (error) {
       if (run !== current) return
-      end({ status: "error", error: message(error) })
+      fail(current, message(error), retryable(error))
       return
     }
 
@@ -376,7 +469,8 @@ export function createAgentRunner(options: AgentRunnerOptions) {
   }
 
   /** The timeline's source answers all at once, so the total is known only then. */
-  async function loadTimeline(current: Run, { prompt, rows, columns, today, targetRowIds }: TimelineStart) {
+  async function loadTimeline(current: Run, args: TimelineStart) {
+    const { prompt, rows, columns, today, targetRowIds } = args
     const wanted = new Set(targetRowIds)
     const sent = rows
       .map((row, index) => ({ ...row, ...resolveSchedule(row, index, today) }))
@@ -386,6 +480,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       const response = await post(
         "/api/agent-timeline",
         {
+          ...runOptions(args),
           prompt,
           today,
           rows: sent,
@@ -395,9 +490,9 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         current.abort.signal
       )
       data = await response.json().catch(() => undefined)
-      if (!Array.isArray(data) || !data.every(isTimelineUpdate)) throw new Error(unexpected)
+      if (!Array.isArray(data) || !data.every(isTimelineUpdate)) throw new RequestError(unexpected)
     } catch (error) {
-      if (run === current) end({ status: "error", error: message(error) })
+      if (run === current) fail(current, message(error), retryable(error))
       return
     }
     if (run !== current) return
@@ -434,51 +529,76 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     pump(current)
   }
 
-  /** Applies the reply's mutations one at a time. */
+  /** Makes a reply's canvas or settings changes one at a time. */
   function step(current: Run) {
     if (run !== current || current.paused || current.timer !== undefined) return
-    const mutation = current.mutations.shift()
-    if (!mutation) return end({ status: "done", note: job.filled ? undefined : noChange })
+    const change = current.changes.shift()
+    if (!change) {
+      const nothing = job.kind === "settings" ? "No settings changed" : noChange
+      return end({ status: "done", note: job.filled ? undefined : nothing })
+    }
     let changed: boolean
     try {
-      if (!options.applyMutation) throw new Error("The canvas isn't available.")
-      changed = options.applyMutation(mutation)
+      changed = change()
     } catch (error) {
       return end({ status: "error", error: message(error) })
     }
     // The callback may have stopped the job.
     if (run !== current) return
     set(changed ? { filled: job.filled + 1 } : { total: job.total - 1 })
-    if (!current.mutations.length) return step(current)
+    if (!current.changes.length) return step(current)
     current.timer = setTimeout(() => {
       current.timer = undefined
       step(current)
-    }, mutationDelayMs)
+    }, current.gap)
   }
 
-  async function loadWorkflow(current: Run, request: WorkflowStart) {
-    let data: unknown
+  /** The whole reply arrives at once; `read` turns it into changes, or undefined if it is malformed. */
+  async function loadChanges(
+    current: Run,
+    path: string,
+    body: AgentWorkflowRequest | AgentSettingsRequest,
+    read: (data: unknown) => (() => boolean)[] | undefined
+  ) {
+    let changes: (() => boolean)[] | undefined
     try {
-      const response = await post("/api/agent-workflow", request, current.abort.signal)
-      data = await response.json().catch(() => undefined)
-      if (!Array.isArray(data) || !data.every(isMutation)) throw new Error(unexpected)
+      const response = await post(path, body, current.abort.signal)
+      changes = read(await response.json().catch(() => undefined))
+      if (!changes) throw new RequestError(unexpected)
     } catch (error) {
-      if (run === current) end({ status: "error", error: message(error) })
+      if (run === current) fail(current, message(error), retryable(error))
       return
     }
     if (run !== current) return
-    current.mutations = [...(data as WorkflowMutation[])]
+    current.changes = changes
     current.received.add("reply")
-    set({ status: current.paused ? "paused" : "running", total: current.mutations.length })
+    set({ status: current.paused ? "paused" : "running", total: changes.length })
     step(current)
   }
 
-  function begin(kind: JobKind, keys: string[], id?: string) {
+  const canvasChanges = (data: unknown) =>
+    Array.isArray(data) && data.every(isMutation)
+      ? data.map((mutation) => () => {
+          if (!options.applyMutation) throw new Error("The canvas isn't available.")
+          return options.applyMutation(mutation)
+        })
+      : undefined
+
+  const settingChanges = (data: unknown) =>
+    settingsUpdates(data)?.map((update) => () => {
+      if (!options.applySettings) throw new Error("The settings aren't available.")
+      return options.applySettings(update)
+    })
+
+  function begin(kind: JobKind, keys: string[], { id, dry = false }: { id?: string; dry?: boolean } = {}) {
     const pending = new Set(keys)
+    const stepped = kind === "workflow" || kind === "settings"
     const current: Run = {
       id: id ?? `run-${Date.now().toString(36)}-${++runs}`,
-      advance: () => (kind === "workflow" ? step(current) : pump(current)),
-      mutations: [],
+      advance: () => (stepped ? step(current) : pump(current)),
+      changes: [],
+      gap: kind === "settings" ? settingDelayMs : mutationDelayMs,
+      dry,
       edited: new Set(),
       abort: new AbortController(),
       pending,
@@ -491,7 +611,13 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     }
     run = current
     job = idleJob
-    set({ kind, status: "thinking", total: pending.size })
+    set({
+      kind,
+      status: "thinking",
+      total: pending.size,
+      ...(!stepped && { runId: current.id }),
+      ...(dry && { dry }),
+    })
     return current
   }
 
@@ -510,20 +636,26 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     /** Returns false when a job is already active or there is nothing to do. */
     start(args: AgentStart): boolean {
       if (run || !args.targets.length || !args.prompt.trim()) return false
-      const current = begin("fill", args.targets.map(cellKey), args.runId)
+      const current = begin("fill", args.targets.map(cellKey), { id: args.runId, dry: args.dryRun })
       current.types = new Map(args.columns.map((column) => [column.key, column.type]))
       void load(current, args)
       return true
     },
     startTimeline(args: TimelineStart): boolean {
       if (run || !args.targetRowIds.length || !args.prompt.trim()) return false
-      void loadTimeline(begin("timeline", []), args)
+      void loadTimeline(begin("timeline", [], { dry: args.dryRun }), args)
       return true
     },
     startWorkflow(request: WorkflowStart): boolean {
       // Before the reply there is nothing to apply, so a pause has nothing to step through.
       if (run || !request.prompt.trim()) return false
-      void loadWorkflow(begin("workflow", []), request)
+      void loadChanges(begin("workflow", []), "/api/agent-workflow", request, canvasChanges)
+      return true
+    },
+    startSettings(request: AgentSettingsRequest): boolean {
+      if (run || !request.prompt.trim()) return false
+      const current = begin("settings", [])
+      void loadChanges(current, "/api/agent-settings", request, settingChanges)
       return true
     },
     /** Resolves with the job as it ended, stopped ones too; at once when none is active. */
@@ -531,7 +663,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       return run ? new Promise((resolve) => waiting.push(resolve)) : Promise.resolve(job)
     },
     /** The run id of the active job that writes cells. */
-    runId: () => (run && job.kind !== "workflow" ? run.id : null),
+    runId: () => (run && (job.kind === "fill" || job.kind === "timeline") ? run.id : null),
     pause() {
       if (!run || run.paused) return
       run.paused = true

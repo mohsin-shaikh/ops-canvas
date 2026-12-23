@@ -52,7 +52,7 @@ const rows = [
 
 type Log = { changes: CellUpdate[][]; selection: string[]; rows: OpsRow[] }
 
-function setup(initial: OpsRow[] = rows, cols = columns, pending?: Map<string, string>) {
+function setup(initial: OpsRow[] = rows, cols = columns, pending?: Map<string, string>, preview?: Map<string, string>) {
   const log: Log = { changes: [], selection: [], rows: initial }
   let replace!: (rows: OpsRow[]) => void
   function App() {
@@ -66,6 +66,7 @@ function setup(initial: OpsRow[] = rows, cols = columns, pending?: Map<string, s
         today={TODAY}
         selection={selection}
         pending={pending}
+        preview={preview}
         onSelectionChange={(ids) => {
           log.selection = ids
           setSelection(ids)
@@ -283,4 +284,10 @@ describe("ActionTimeline", () => {
     await replace(rows)
     expect(screen.getAllByRole("option")).toHaveLength(4)
   })
+})
+
+it("marks a previewed block and says what the sheet holds", () => {
+  setup(rows, columns, undefined, new Map([["a:@durationHours", ""]]))
+  expect(block("Acme").hasAttribute("data-preview")).toBe(true)
+  expect(block("Acme").title).toContain("Preview. Now: hours not set")
 })

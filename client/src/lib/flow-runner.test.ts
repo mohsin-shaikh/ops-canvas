@@ -235,3 +235,47 @@ describe("flow runner", () => {
     expect(t.run()).toMatchObject({ status: "error", error: "Add a trigger to start the flow." })
   })
 })
+
+describe("flow dry run", () => {
+  it("sends new columns and writes to the preview, and downloads nothing", async () => {
+    let sheet = base
+    let run!: FlowRun
+    const real = vi.fn()
+    const previewed: CellChange[] = []
+    const fills: FlowFill[] = []
+    const flow = createFlowRunner({
+      stepMs: 0,
+      getSheet: (dryRun) => (dryRun ? sheet : base),
+      addColumns: real,
+      write: real,
+      preview: {
+        addColumns: (columns) => (sheet = { ...sheet, columns: [...sheet.columns, ...columns] }),
+        write: (change) => previewed.push(change),
+      },
+      fill: async (request) => {
+        fills.push(request)
+        return { status: "done", filled: request.targets.length }
+      },
+      pauseFill: () => {},
+      resumeFill: () => {},
+      stopFill: () => {},
+      download: real,
+      onChange: (next) => (run = next),
+    })
+    flow.start(
+      flowOf([
+        node("t", "trigger"),
+        node("m", "model", { outputs: ["Summary"] }),
+        node("f", "action", { operation: "flag" }),
+        node("e", "action", { operation: "export" }),
+      ]),
+      { dryRun: true }
+    )
+    await tick()
+    expect(run.status).toBe("done")
+    expect(real).not.toHaveBeenCalled()
+    expect(fills[0]).toMatchObject({ dryRun: true })
+    expect(previewed).toHaveLength(3)
+    expect(run.steps.e!.detail).toBe("Dry run: would download 3 rows")
+  })
+})
