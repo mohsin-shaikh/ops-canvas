@@ -101,3 +101,9 @@ npx vercel deploy --prod
 ### 3. Check it
 
 Open `https://<your-api>/api/health`; it should show `{"ok":true}`. Then open the client and run a command. If the client says it can't reach the server, check that `CLIENT_ORIGIN` matches the client's URL exactly, and rebuild the client after any change to `VITE_API_BASE_URL`.
+
+## License
+
+Copyright (C) 2026 Mohsin Shaikh
+
+OpsCanvas is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (AGPL-3.0-only). You can use, change and share it. If you distribute it, or let people use a modified version over a network, you must offer them its source code under the same license.
