@@ -96,7 +96,7 @@ export function SettingsPanel({ open, onOpenChange, settings, onChange, models, 
     <Drawer open={open} onOpenChange={(next) => onOpenChange(next)} modal={false} side="right" closeOnOutsidePress={false}>
       <DrawerContent
         initialFocus='[data-slot="radio"][data-checked]'
-        className="settings-panel absolute top-[var(--top-height,3rem)] right-0 bottom-0 flex w-[360px] max-w-[calc(100vw-1.5rem)] flex-col gap-4 overflow-y-auto border-l border-line bg-surface p-4 text-ink shadow-xl"
+        className="settings-panel absolute top-[var(--top-height,3rem)] right-0 bottom-0 z-40 flex w-[360px] max-w-[calc(100vw-1.5rem)] flex-col gap-4 overflow-y-auto border-l border-line bg-surface p-4 text-ink shadow-xl"
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex flex-col gap-0.5">

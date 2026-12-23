@@ -32,6 +32,10 @@ The chips beside the agent prompt show the model, rows per batch, auto-approve a
 | Auto-approve low-risk changes | Skips review when an empty text or yes/no cell is filled. Other changes still wait for review, and all of them can be undone. |
 | Dry run | Shows proposed cell and schedule changes without touching the sheet. Apply or discard them from the agent bar. Canvas edits aren't covered. |
 
+## Chat
+
+The **Chat** button at the top right (or "Open chat" in Cmd+K) opens a drawer beside the sheet. It logs each request for the open tab and its result: fills, timeline changes, canvas steps, flow runs and settings commands, with whether the changes are waiting for review, approved, applied or undone. **Show** jumps to the cells, timeline rows or canvas steps an entry changed. The chat takes instructions for the open tab; it doesn't answer questions yet. The log isn't kept after a reload.
+
 ## Environment variables
 
 Server (`server/.env` locally, your host's settings in production):

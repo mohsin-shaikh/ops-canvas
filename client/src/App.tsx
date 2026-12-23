@@ -13,10 +13,11 @@ import {
   ToastRegion,
   ToastTitle,
 } from "@ui-sdk/react/toast"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { ActionTimeline } from "./components/action-timeline/action-timeline"
-import { AgentBar, button } from "./components/agent-panel/agent-runner"
+import { AgentBar, button, emptyDrafts, type Drafts } from "./components/agent-panel/agent-runner"
+import { ChatDrawer } from "./components/chat-drawer/chat-drawer"
 import { AutomationCanvas } from "./components/automation-canvas/automation-canvas"
 import { CommandBar, type PaletteCommand } from "./components/command-palette/command-bar"
 import { OpsGrid } from "./components/ops-grid/ops-grid"
@@ -31,6 +32,7 @@ import {
   type RunnerJob,
 } from "./lib/agent-actions"
 import { apiUrl } from "./lib/api"
+import { finishEntry, flowText, jobText, linksFor, setOutcome, startEntry, touchCells, touchNodes } from "./lib/chat"
 import { parsePaste } from "./lib/clipboard"
 import { downloadCsv, parseCsv } from "./lib/csv"
 import { createFlowRunner, idleFlow, isFlowActive } from "./lib/flow-runner"
@@ -67,6 +69,7 @@ import {
   saveSettings,
 } from "./lib/settings"
 import { templates, type Template } from "./lib/templates"
+import type { ChatEntry, ChatLink } from "./types/chat"
 import { applyMutations, runOrder, starterFlow } from "./lib/workflow"
 import type { AgentSettings, ModelsResponse, SettingsUpdate } from "./types/settings"
 import type { Workflow, WorkflowMutation } from "./types/workflow"
@@ -99,6 +102,51 @@ const undoMs = 8000
 
 const sourceUrl = "https://github.com/mohsin-shaikh/ops-canvas"
 
+/** Where the chat drawer starts to sit beside the sheet rather than over it. */
+const sideBySideWidth = 1100
+const chatStorageKey = "opscanvas.chat"
+/** Cells a run changes are recorded at most this often. */
+const touchMs = 100
+const chatToggle = "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 font-medium whitespace-nowrap hover:bg-canvas"
+
+let chatIds = 0
+/** A new id for a chat entry that has no run id of its own. */
+const chatId = (kind: string) => `${kind}-${Date.now().toString(36)}-${++chatIds}`
+
+/** A saved open or closed state; closed the first time. Storage can be blocked, so it never throws. */
+function loadChatOpen() {
+  try {
+    return localStorage.getItem(chatStorageKey) === "open"
+  } catch {
+    return false
+  }
+}
+
+function saveChatOpen(open: boolean) {
+  try {
+    localStorage.setItem(chatStorageKey, open ? "open" : "closed")
+  } catch {
+    // Not kept: the chat still opens and closes for this visit.
+  }
+}
+
+/** The end state of a job or flow, as the chat log names it. */
+const endStatus = (status: string): "done" | "error" | "stopped" =>
+  status === "done" ? "done" : status === "error" ? "error" : "stopped"
+
+/** Sorted fields without the position, so moving a step is not a change to it. */
+const sameStep = (a: object, b: object) => {
+  const keep = (node: object) =>
+    JSON.stringify(Object.entries(node).filter(([key]) => key !== "x" && key !== "y").sort(([x], [y]) => x.localeCompare(y)))
+  return keep(a) === keep(b)
+}
+
+/** Steps that were added or changed, not moved. */
+function changedNodeIds(before: Workflow, after: Workflow) {
+  const known = new Map(before.nodes.map((node) => [node.id, node]))
+  return after.nodes.filter((node) => !known.has(node.id) || !sameStep(known.get(node.id)!, node)).map((node) => node.id)
+}
+
 const rowCount = (n: number) => `${n} ${n === 1 ? "row" : "rows"}`
 const changeCount = (n: number) => `${n} ${n === 1 ? "change" : "changes"}`
 
@@ -107,7 +155,7 @@ const highlightMs = 1600
 const noFields: ReadonlySet<keyof AgentSettings> = new Set()
 
 /** What a failed job needs to be sent again, with the settings of the moment. */
-type Retry = { dry: boolean } & (
+type Retry = { dry: boolean; /** Its chat entry, which a retry carries on. */ entry?: string } & (
   | { kind: "fill"; prompt: string; runId: string; targets: CellRef[] }
   | { kind: "timeline"; prompt: string; targetRowIds: string[] }
   | { kind: "workflow"; prompt: string; selected: string[] }
@@ -152,6 +200,7 @@ interface Snapshot {
   touched: boolean
   stack: CanvasEntry[]
   template: string | null
+  entries: ChatEntry[]
 }
 
 export interface AppProps {
@@ -189,6 +238,28 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   const offlineRef = useRef(false)
   const modelRequest = useRef<AbortController | null>(null)
   const [panelOpen, setPanelOpen] = useState(false)
+  const [chatOpen, setChatOpen] = useState(loadChatOpen)
+  const chatOpenRef = useRef(chatOpen)
+  const chatButton = useRef<HTMLButtonElement>(null)
+  /** Set when the user opens the chat, so its prompt gets the focus once it is there. */
+  const focusPromptOnOpen = useRef(false)
+  /** One prompt per tab, kept here so it survives opening and closing the chat. */
+  const [drafts, setDrafts] = useState<Drafts>(emptyDrafts)
+  /** The chat log, and a ref for writers that run between renders. */
+  const [entries, setEntries] = useState<ChatEntry[]>([])
+  const entriesRef = useRef<ChatEntry[]>([])
+  /** The chat entry of the runner's fill, timeline, canvas or settings job, and of the flow. */
+  const jobEntry = useRef<string | null>(null)
+  const flowEntry = useRef<string | null>(null)
+  /** Canvas job number to its chat entry, so undoing a canvas change can say so. */
+  const jobEntries = useRef(new Map<number, string>())
+  /** Which chat entry proposed each previewed cell, by historyKey. */
+  const previewOwners = useRef(new Map<string, string>())
+  /** The chat entries behind a run whose id is not an entry's own: an applied preview, or a timeline retry. */
+  const runEntries = useRef(new Map<string, string[]>())
+  /** Cells recorded for each entry since the last flush. */
+  const touches = useRef(new Map<string, CellRef[]>())
+  const touchTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
   const [changed, setChanged] = useState(noFields)
   const changedTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
   const [preview, setPreview] = useState(emptyPreview)
@@ -256,6 +327,14 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
         setJob(next)
         // A flow's fills fail as part of the flow, which offers its own retry.
         if (next.status === "error" && next.retryable && flow.runId() === null) offerFailed(next)
+        const id = jobEntry.current
+        if (id && !isJobActive(next)) {
+          jobEntry.current = null
+          flushTouches()
+          const entry = entryNow(id)
+          if (entry)
+            finishChat(id, endStatus(next.status), next.kind === "settings" ? settingsText(next) : jobText(next, entry))
+        }
       },
     })
   )
@@ -292,6 +371,13 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
         }
         const summary = tallyRef.current?.runId === lastFlowId.current && tallyText(tallyRef.current!)
         if (next.status === "done" && summary) setNotice(summary)
+        const id = flowEntry.current
+        if (id && !isFlowActive(next)) {
+          flowEntry.current = null
+          flushTouches()
+          const entry = entryNow(id)
+          if (entry) finishChat(id, endStatus(next.status), flowText(next, entry))
+        }
       },
     })
   )
@@ -299,9 +385,20 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     () => () => {
       flow.stop()
       runner.stop()
+      clearTimeout(touchTimer.current)
     },
     [flow, runner]
   )
+
+  // Opening the chat from the header or Cmd+K puts the cursor in its prompt.
+  useEffect(() => {
+    if (!chatOpen || !focusPromptOnOpen.current) return
+    const frame = requestAnimationFrame(() => {
+      focusPromptOnOpen.current = false
+      document.querySelector<HTMLElement>('textarea[aria-label="Instruction for the agent"]')?.focus()
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [chatOpen])
 
   function loadModels() {
     modelRequest.current?.abort()
@@ -428,6 +525,124 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   function previewWrite(update: CellUpdate) {
     previewSeq.current = ++clock.current
     commitPreview(propose(sheetRef.current, previewRef.current, update))
+    const owner = flow.runId() ?? jobEntry.current
+    // A proposal that matches what the cell already holds changes nothing, so it isn't in the preview.
+    if (owner && previewRef.current.cells.has(historyKey(update.rowId, update.columnKey))) {
+      previewOwners.current.set(historyKey(update.rowId, update.columnKey), owner)
+      touchCell(owner, { rowId: update.rowId, columnKey: update.columnKey })
+    }
+  }
+
+  /** Chat entries that proposed the cells in a preview. */
+  function previewOwnerIds(current: Preview) {
+    const ids = new Set<string>()
+    for (const key of current.cells.keys()) {
+      const owner = previewOwners.current.get(key)
+      if (owner) ids.add(owner)
+    }
+    return [...ids]
+  }
+
+  // ---- chat log. Cells are queued and written at most every touchMs; an entry is flushed before it ends.
+  function commitEntries(next: ChatEntry[]) {
+    entriesRef.current = next
+    setEntries(next)
+  }
+
+  function touchCell(id: string, cell: CellRef) {
+    const queue = touches.current.get(id)
+    if (queue) queue.push(cell)
+    else touches.current.set(id, [cell])
+    touchTimer.current ??= setTimeout(flushTouches, touchMs)
+  }
+
+  function flushTouches() {
+    clearTimeout(touchTimer.current)
+    touchTimer.current = undefined
+    if (!touches.current.size) return
+    let next = entriesRef.current
+    for (const [id, cells] of touches.current) next = touchCells(next, id, cells)
+    touches.current.clear()
+    if (next !== entriesRef.current) commitEntries(next)
+  }
+
+  function entryNow(id: string) {
+    return entriesRef.current.find((entry) => entry.id === id)
+  }
+
+  function startChat(entry: Pick<ChatEntry, "id" | "prompt" | "kind" | "dry">) {
+    flushTouches()
+    commitEntries(startEntry(entriesRef.current, entry))
+  }
+
+  /** Ends an entry. An entry with changes that nothing is waiting on counts as approved. */
+  function finishChat(id: string, status: "done" | "stopped" | "error", text: string) {
+    flushTouches()
+    const current = entryNow(id)
+    if (!current || current.status !== "working") return
+    let next = finishEntry(entriesRef.current, id, status, text)
+    const pendingNow = pendingChanges(historyRef.current)
+    if (!current.dry && current.cells.length && !current.cells.some((cell) => pendingNow.has(historyKey(cell.rowId, cell.columnKey))))
+      next = setOutcome(next, [id], "approved")
+    commitEntries(next)
+  }
+
+  /** A job's end text; settings name what they changed. */
+  function settingsText(job: RunnerJob) {
+    if (job.status === "error") return job.error || "The change failed."
+    if (job.status !== "done") return "Stopped."
+    return job.note ?? describeUpdate(applied.current, modelsRef.current.models)
+  }
+
+  function setChatState(open: boolean) {
+    chatOpenRef.current = open
+    setChatOpen(open)
+    saveChatOpen(open)
+  }
+
+  function openChat() {
+    focusPromptOnOpen.current = true
+    setChatState(true)
+  }
+
+  function closeChat() {
+    setChatState(false)
+    chatButton.current?.focus()
+  }
+
+  function toggleChat() {
+    if (chatOpenRef.current) closeChat()
+    else openChat()
+  }
+
+  function newChat() {
+    flushTouches()
+    touches.current.clear()
+    commitEntries([])
+  }
+
+  /** Takes the user to where an entry's change is. Below the side-by-side width the chat steps aside. */
+  function showLink({ target }: ChatLink) {
+    if (window.innerWidth < sideBySideWidth) setChatState(false)
+    if (target.view === "grid") {
+      inGrid((grid) => {
+        grid.select(target.cells)
+        const first = target.cells[0]
+        if (first) grid.focusCell(first)
+      })
+    } else if (target.view === "timeline") {
+      setView("timeline")
+      setTimelineSelection(target.rowIds)
+    } else {
+      setView("automation")
+      setCanvasSelection(target.nodeIds)
+    }
+    // A button that just went away would drop the focus to the page.
+    requestAnimationFrame(() => {
+      const active = document.activeElement
+      if (!active || active === document.body)
+        document.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus()
+    })
   }
 
   function previewColumns(columns: OpsColumn[]) {
@@ -514,8 +729,10 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     setHistory(next)
   }
 
-  function recordRun(change: CellChange) {
+  /** `attribute` is false for an applied preview, whose cells its proposing entries already hold. */
+  function recordRun(change: CellChange, attribute = true) {
     runSeqs.current.set(change.runId, ++clock.current)
+    if (attribute) touchCell(flow.runId() ?? runEntries.current.get(change.runId)?.[0] ?? change.runId, { rowId: change.rowId, columnKey: change.columnKey })
     // A real write replaces whatever was proposed for the cell.
     if (previewRef.current.cells.has(historyKey(change.rowId, change.columnKey))) {
       dropCells([{ rowId: change.rowId, columnKey: change.columnKey, value: change.newValue }])
@@ -584,6 +801,11 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     const before = workflowRef.current
     const next = applyMutations(before, [mutation])
     changeWorkflow(next, jobSeq.current)
+    const owner = jobEntry.current
+    if (owner && next !== before) {
+      const nodeIds = changedNodeIds(before, next)
+      if (nodeIds.length) commitEntries(touchNodes(entriesRef.current, owner, nodeIds))
+    }
     return next !== before
   }
 
@@ -623,8 +845,14 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   }
 
   function approve() {
+    flushTouches()
     const size = pendingChanges(historyRef.current).size
     if (!size) return
+    const pendingNow = pendingChanges(historyRef.current)
+    const waiting = entriesRef.current
+      .filter((entry) => !entry.dry && entry.cells.some((cell) => pendingNow.has(historyKey(cell.rowId, cell.columnKey))))
+      .map((entry) => entry.id)
+    commitEntries(setOutcome(entriesRef.current, waiting, "approved"))
     commitHistory(approveAll(historyRef.current))
     if (tallyRef.current?.waiting.size)
       setTally((tallyRef.current = { ...tallyRef.current, waiting: new Set() }))
@@ -633,10 +861,13 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
 
   /** Drops the proposed changes, stopping a dry run that is still adding to them. */
   function discard() {
+    flushTouches()
+    const owners = previewOwnerIds(previewRef.current)
     if (flow.runId() !== null && flowDry.current) flow.stop()
     if (jobRef.current.dry) runner.dismiss()
     if (retryRef.current?.dry) dropRetry()
     commitPreview(emptyPreview)
+    commitEntries(setOutcome(entriesRef.current, owners, "discarded"))
     setNotice("Discarded the preview")
     return true
   }
@@ -657,6 +888,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
 
   /** Takes back the latest run on cells. Returns false when there was nothing to do. */
   function undoRun() {
+    flushTouches()
     const flowing = flow.runId()
     const running = flowing ?? runner.runId()
     if (running === null && !canUndo(historyRef.current)) return false
@@ -681,6 +913,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     })
     commitHistory(state)
     if (!updates.length && running === null) return false
+    if (undone) commitEntries(setOutcome(entriesRef.current, runEntries.current.get(undone) ?? [undone], "undone"))
     commitRows(updates)
     if (!canvasJob) {
       dropRetry()
@@ -699,6 +932,8 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
       dropRetry()
       runner.dismiss()
     }
+    const owner = entry.job === undefined ? undefined : jobEntries.current.get(entry.job)
+    if (owner) commitEntries(setOutcome(entriesRef.current, [owner], "undone"))
     commitStack(stackRef.current.slice(0, -1))
     commitWorkflow(entry.workflow)
     setNotice("Undid canvas change")
@@ -731,6 +966,12 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   function replaceSheet(next: Sheet, restore?: Snapshot, templateId: string | null = null) {
     stopRuns()
     runner.dismiss()
+    flushTouches()
+    touches.current.clear()
+    jobEntry.current = null
+    flowEntry.current = null
+    previewOwners.current.clear()
+    commitEntries(restore?.entries ?? [])
     dropRetry()
     toaster.dismiss()
     commitPreview(emptyPreview)
@@ -758,6 +999,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   /** Replaces the sheet and offers to take that back. */
   function loadSheet(next: Sheet, title: string, templateId: string | null = null) {
     stopRuns()
+    flushTouches()
     const before: Snapshot = {
       sheet: sheetRef.current,
       workflow: workflowRef.current,
@@ -765,6 +1007,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
       touched: touched.current,
       stack: stackRef.current,
       template: templateRef.current,
+      entries: entriesRef.current,
     }
     replaceSheet(next, undefined, templateId)
     replaceToast.current = toaster(title, {
@@ -917,6 +1160,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     if (flow.runId() !== null) return
     if (runDisabledReason) return setNotice(runDisabledReason)
     // A finished job's counter would read as part of this run.
+    jobEntry.current = null
     runner.dismiss()
     setNotice("")
     flowSeq.current = ++clock.current
@@ -925,7 +1169,11 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     flowDry.current = dry
     flowFailure.current = null
     began({ kind: "flow", runId: "", dry }, autoApprove)
-    flow.start(workflowRef.current, { runId, dryRun: dry })
+    // The entry exists before the flow starts, which can fail at once and still end it.
+    const id = runId ?? chatId("flow")
+    startChat({ id, prompt: "Run flow", kind: "flow", dry })
+    flowEntry.current = id
+    flow.start(workflowRef.current, { runId: id, dryRun: dry })
     lastFlowId.current = flow.runId()
     // Nothing has been written yet: the first step is only just under way.
     if (lastFlowId.current) attempt.current = { kind: "flow", runId: lastFlowId.current, dry }
@@ -942,10 +1190,12 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     const started = runner.start({ prompt, rows, columns, targets: cells, runId: id, model, batchSize, dryRun: dry })
     if (!started) return
     jobSeq.current = ++clock.current
+    jobEntry.current = id
+    startChat({ id, prompt, kind: "fill", dry })
     began({ kind: "fill", prompt, runId: id, targets: cells, dry })
   }
 
-  function runTimeline(prompt: string, only?: string[], dry = settingsRef.current.dryRun) {
+  function runTimeline(prompt: string, only?: string[], dry = settingsRef.current.dryRun, entry?: string) {
     if (flow.runId() !== null) return
     const { rows, columns } = runSheet(dry)
     const { model, batchSize } = settingsRef.current
@@ -954,10 +1204,16 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     const started = runner.startTimeline({ prompt, rows, columns, today, targetRowIds, model, batchSize, dryRun: dry })
     if (!started) return
     jobSeq.current = ++clock.current
-    began({ kind: "timeline", prompt, targetRowIds, dry })
+    // The timeline's run id is the runner's own, and new for each attempt.
+    const runId = runner.runId()
+    const id = entry ?? runId ?? chatId("timeline")
+    if (runId) runEntries.current.set(runId, [id])
+    jobEntry.current = id
+    startChat({ id, prompt, kind: "timeline", dry })
+    began({ kind: "timeline", prompt, targetRowIds, dry, entry: id })
   }
 
-  function runWorkflow(prompt: string, selected = canvasSelection) {
+  function runWorkflow(prompt: string, selected = canvasSelection, entry?: string) {
     if (flow.runId() !== null) return
     const { model, batchSize } = settingsRef.current
     const started = runner.startWorkflow({
@@ -970,7 +1226,11 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     })
     if (!started) return
     jobSeq.current = ++clock.current
-    began({ kind: "workflow", prompt, selected, dry: false })
+    const id = entry ?? chatId("canvas")
+    jobEntry.current = id
+    jobEntries.current.set(jobSeq.current, id)
+    startChat({ id, prompt, kind: "workflow", dry: false })
+    began({ kind: "workflow", prompt, selected, dry: false, entry: id })
   }
 
   /** The panel focuses itself as it opens; a typed command keeps focus where it was. */
@@ -986,13 +1246,17 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
     setPanelOpen(true)
   }
 
-  function runSettings(prompt: string) {
+  function runSettings(prompt: string, entry?: string) {
     if (flow.runId() !== null) return
     applied.current = {}
     if (!runner.startSettings({ prompt, settings: settingsRef.current })) return
-    began({ kind: "settings", prompt, dry: false })
+    const id = entry ?? chatId("settings")
+    jobEntry.current = id
+    startChat({ id, prompt, kind: "settings", dry: false })
+    began({ kind: "settings", prompt, dry: false, entry: id })
     setNotice("")
-    openPanelBeside()
+    // With the chat open the chips flash and the chat carries the result, so the panel stays shut.
+    if (!chatOpenRef.current) openPanelBeside()
     void runner.finished().then(({ status, note }) => {
       if (status === "done" && !note) setNotice(describeUpdate(applied.current, modelsRef.current.models))
     })
@@ -1007,15 +1271,15 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
       const ids = new Set(rows.map((row) => row.id))
       if (again.kind === "timeline") {
         const left = again.targetRowIds.filter((id) => ids.has(id))
-        if (left.length) runTimeline(again.prompt, left, again.dry)
+        if (left.length) runTimeline(again.prompt, left, again.dry, again.entry)
         return
       }
       const keys = new Set(columns.map((column) => column.key))
       const left = again.targets.filter((cell) => ids.has(cell.rowId) && keys.has(cell.columnKey))
       run(again.prompt, left, again.dry, again.runId)
     }
-    else if (again.kind === "workflow") runWorkflow(again.prompt, again.selected)
-    else if (again.kind === "settings") runSettings(again.prompt)
+    else if (again.kind === "workflow") runWorkflow(again.prompt, again.selected, again.entry)
+    else if (again.kind === "settings") runSettings(again.prompt, again.entry)
     else runFlow(again.runId, again.dry)
   }
 
@@ -1024,13 +1288,16 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
   /** Writes the preview into the sheet as one run. */
   function applyPreview() {
     if (flow.runId() !== null || isJobActive(jobRef.current)) return
+    flushTouches()
     const { cells, columns } = previewRef.current
+    const owners = previewOwnerIds(previewRef.current)
     commitPreview(emptyPreview)
     addColumns(columns)
     dropRetry()
     runner.dismiss()
     autoApprove.current = settingsRef.current.autoApprove
     const runId = `apply-${Date.now().toString(36)}-${++sent.current}`
+    runEntries.current.set(runId, owners)
     const byId = new Map(sheetRef.current.rows.map((row) => [row.id, row]))
     const changes = [...cells.values()].flatMap(({ rowId, columnKey, value }) => {
       const row = byId.get(rowId)
@@ -1040,7 +1307,8 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
         : [{ runId, rowId, columnKey, oldValue, newValue: value }]
     })
     commitRows(changes.map(({ rowId, columnKey, newValue }) => ({ rowId, columnKey, value: newValue })))
-    for (const change of changes) recordRun(change)
+    for (const change of changes) recordRun(change, false)
+    commitEntries(setOutcome(entriesRef.current, owners, "applied"))
     const summary = tallyRef.current?.runId === runId ? tallyText(tallyRef.current) : ""
     setNotice(`Applied ${changeCount(changes.length)}${summary && `, ${summary}`}`)
   }
@@ -1082,6 +1350,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
       run: () => (view === "timeline" ? setTimelineSelection([]) : gridRef.current?.clearSelection()),
     },
     { id: "settings", label: "Agent settings", keywords: "model batch dry run auto-approve", run: () => setPanelOpen(true) },
+    { id: "chat", label: chatOpen ? "Close chat" : "Open chat", keywords: "assistant log history requests results", run: toggleChat },
     ...(hasPreview(preview) && !active && !flowing
       ? [
           { id: "apply-preview", label: "Apply preview", keywords: "dry run", run: applyPreview },
@@ -1135,6 +1404,92 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
       }))
     : []
 
+  /** Entries whose changes still wait for a decision: pending cells, or a dry run's preview. */
+  const waiting = useMemo(
+    () =>
+      new Set(
+        entries
+          .filter(
+            (entry) =>
+              !entry.outcome &&
+              entry.cells.some((cell) => {
+                const key = historyKey(cell.rowId, cell.columnKey)
+                return pendingAgentCells.has(key) || (entry.dry && preview.cells.has(key))
+              })
+          )
+          .map((entry) => entry.id)
+      ),
+    [entries, pendingAgentCells, preview]
+  )
+  const stepIds = useMemo(() => new Set(workflow.nodes.map((node) => node.id)), [workflow])
+
+  // A filled cell makes new rows but no new row ids, so the chat's links needn't be worked out again.
+  const linkRows = useRef(sheet.rows)
+  if (linkRows.current.length !== sheet.rows.length || linkRows.current.some((row, i) => row.id !== sheet.rows[i]?.id))
+    linkRows.current = sheet.rows
+  const rowsForLinks = linkRows.current
+  const chatLinks = useCallback(
+    (entry: ChatEntry) => linksFor(entry, { columns: sheet.columns, rows: rowsForLinks }, stepIds),
+    [sheet.columns, rowsForLinks, stepIds]
+  )
+
+  const agentBar = (placement: "top" | "chat") => (
+    <AgentBar
+      placement={placement}
+      drafts={drafts}
+      onDraftsChange={setDrafts}
+      job={job}
+      mode={mode}
+      targetCount={targetCount}
+      selectedCount={mode === "workflow" ? canvasSelection.length : selectedBlocks}
+      pendingCount={pendingAgentCells.size}
+      canUndo={undoable}
+      notice={notice}
+      approved={approved}
+      preview={previewLabel}
+      previewUndoNext={previewUndoNext}
+      modelLabel={models.list.models.find((item) => item.id === settings.model)?.label ?? settings.model}
+      batchSize={settings.batchSize}
+      autoApprove={settings.autoApprove}
+      dryRun={settings.dryRun}
+      changed={changed}
+      settingsOpen={panelOpen}
+      onOpenSettings={togglePanel}
+      onToggleAutoApprove={() => changeSettings({ autoApprove: !settingsRef.current.autoApprove })}
+      onToggleDryRun={() => changeSettings({ dryRun: !settingsRef.current.dryRun })}
+      canRetry={retry !== null && job.status === "error"}
+      onRetry={runRetry}
+      onApply={applyPreview}
+      onDiscard={() => void discard()}
+      flow={flowRun}
+      showFlow={view !== "automation"}
+      canUndoCanvas={canUndoCanvas}
+      canvasUndoNext={canvasUndoNext}
+      onUndoCanvas={() => void undoCanvas()}
+      onPauseFlow={flow.pause}
+      onResumeFlow={flow.resume}
+      onStopFlow={flow.stop}
+      onApproveAll={approve}
+      onUndo={() => void undoRun()}
+      onRun={(prompt) =>
+        looksLikeSettings(prompt)
+          ? runSettings(prompt)
+          : mode === "timeline"
+          ? runTimeline(prompt)
+          : mode === "workflow"
+            ? runWorkflow(prompt)
+            : run(prompt, targets)
+      }
+      onPause={runner.pause}
+      onResume={runner.resume}
+      onStop={runner.stop}
+      onDismiss={() => {
+        dropRetry()
+        runner.dismiss()
+      }}
+    />
+  )
+
   return (
     <Tabs value={view} onValueChange={(next) => next && setView(next as View)} className="flex h-full flex-col">
       <div ref={topRef}>
@@ -1169,6 +1524,15 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
               askDisabled={active || flowing}
               className={button}
             />
+            <button
+              ref={chatButton}
+              type="button"
+              aria-expanded={chatOpen}
+              onClick={toggleChat}
+              className={`${chatToggle} ${chatOpen ? "border-accent bg-accent-soft" : "border-line bg-surface"}`}
+            >
+              Chat
+            </button>
           </div>
         </header>
 
@@ -1181,57 +1545,7 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
           </div>
         )}
 
-        <AgentBar
-          job={job}
-          mode={mode}
-          targetCount={targetCount}
-          selectedCount={mode === "workflow" ? canvasSelection.length : selectedBlocks}
-          pendingCount={pendingAgentCells.size}
-          canUndo={undoable}
-          notice={notice}
-          approved={approved}
-          preview={previewLabel}
-          previewUndoNext={previewUndoNext}
-          modelLabel={models.list.models.find((item) => item.id === settings.model)?.label ?? settings.model}
-          batchSize={settings.batchSize}
-          autoApprove={settings.autoApprove}
-          dryRun={settings.dryRun}
-          changed={changed}
-          settingsOpen={panelOpen}
-          onOpenSettings={togglePanel}
-          onToggleAutoApprove={() => changeSettings({ autoApprove: !settingsRef.current.autoApprove })}
-          onToggleDryRun={() => changeSettings({ dryRun: !settingsRef.current.dryRun })}
-          canRetry={retry !== null && job.status === "error"}
-          onRetry={runRetry}
-          onApply={applyPreview}
-          onDiscard={() => void discard()}
-          flow={flowRun}
-          showFlow={view !== "automation"}
-          canUndoCanvas={canUndoCanvas}
-          canvasUndoNext={canvasUndoNext}
-          onUndoCanvas={() => void undoCanvas()}
-          onPauseFlow={flow.pause}
-          onResumeFlow={flow.resume}
-          onStopFlow={flow.stop}
-          onApproveAll={approve}
-          onUndo={() => void undoRun()}
-          onRun={(prompt) =>
-            looksLikeSettings(prompt)
-              ? runSettings(prompt)
-              : mode === "timeline"
-              ? runTimeline(prompt)
-              : mode === "workflow"
-                ? runWorkflow(prompt)
-                : run(prompt, targets)
-          }
-          onPause={runner.pause}
-          onResume={runner.resume}
-          onStop={runner.stop}
-          onDismiss={() => {
-            dropRetry()
-            runner.dismiss()
-          }}
-        />
+        {!chatOpen && agentBar("top")}
       </div>
 
       <FileInput
@@ -1251,63 +1565,84 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
         </FileInputDropzone>
       </FileInput>
 
-      {/* While the settings panel is open on a wide window, the sheet keeps clear of it. */}
-      <main className={`relative min-h-0 flex-1 ${panelOpen ? "min-[1100px]:pr-[360px]" : ""}`}>
-        <TabsPanel value="grid" keepMounted className="h-full">
-          <div className="h-full">
-            <OpsGrid
-              key={version}
-              ref={gridRef}
-              className="h-full"
-              columns={shown.columns}
-              rows={shown.rows}
-              selection={selection}
-              onSelectionChange={setSelection}
-              pending={pendingAgentCells}
-              preview={previewNow}
-              // Apply the one change: the grid's rows can lag behind a schedule write.
-              onRowsChange={(_rows, update, source) =>
-                source === "user" ? userEdit([update]) : commitRows([update])
-              }
-            />
+      <div className="relative flex min-h-0 flex-1">
+        {/* While the settings panel is open on a wide window, the sheet keeps clear of it. With the chat open the panel sits over the chat instead. */}
+        <main className={`relative min-h-0 min-w-0 flex-1 ${panelOpen && !chatOpen ? "min-[1100px]:pr-[360px]" : ""}`}>
+          <TabsPanel value="grid" keepMounted className="h-full">
+            <div className="h-full">
+              <OpsGrid
+                key={version}
+                ref={gridRef}
+                className="h-full"
+                columns={shown.columns}
+                rows={shown.rows}
+                selection={selection}
+                onSelectionChange={setSelection}
+                pending={pendingAgentCells}
+                preview={previewNow}
+                // Apply the one change: the grid's rows can lag behind a schedule write.
+                onRowsChange={(_rows, update, source) =>
+                  source === "user" ? userEdit([update]) : commitRows([update])
+                }
+              />
+            </div>
+          </TabsPanel>
+          <TabsPanel value="timeline" className="h-full">
+            <div className="h-full">
+              <ActionTimeline
+                key={version}
+                className="h-full"
+                columns={shown.columns}
+                rows={shown.rows}
+                today={today}
+                selection={timelineSelection}
+                onSelectionChange={setTimelineSelection}
+                onChange={userEdit}
+                pending={pendingAgentCells}
+                preview={previewNow}
+              />
+            </div>
+          </TabsPanel>
+          <TabsPanel value="automation" className="h-full">
+            <div className="h-full">
+              <AutomationCanvas
+                key={version}
+                className="h-full"
+                workflow={workflow}
+                columns={sheet.columns}
+                selection={canvasSelection}
+                onSelectionChange={setCanvasSelection}
+                onChange={(next) => changeWorkflow(next)}
+                run={flowRun}
+                runDisabledReason={runDisabledReason}
+                onRun={() => runFlow()}
+                onPause={flow.pause}
+                onResume={flow.resume}
+                onStop={flow.stop}
+              />
+            </div>
+          </TabsPanel>
+        </main>
+
+        {/* Beside the sheet from the side-by-side width; below it, over the sheet's right side without pushing it. */}
+        {chatOpen && (
+          <div
+            className="absolute inset-y-0 right-0 z-30 flex w-[360px] max-w-[100vw] shrink-0 flex-col bg-surface shadow-xl min-[1100px]:static min-[1100px]:z-auto min-[1100px]:shadow-none [&>*]:min-h-0 [&>*]:flex-1"
+          >
+            <ChatDrawer
+              entries={entries}
+              links={chatLinks}
+              waiting={waiting}
+              onShow={showLink}
+              onNewChat={newChat}
+              newChatDisabled={active || flowing}
+              onClose={closeChat}
+            >
+              {agentBar("chat")}
+            </ChatDrawer>
           </div>
-        </TabsPanel>
-        <TabsPanel value="timeline" className="h-full">
-          <div className="h-full">
-            <ActionTimeline
-              key={version}
-              className="h-full"
-              columns={shown.columns}
-              rows={shown.rows}
-              today={today}
-              selection={timelineSelection}
-              onSelectionChange={setTimelineSelection}
-              onChange={userEdit}
-              pending={pendingAgentCells}
-              preview={previewNow}
-            />
-          </div>
-        </TabsPanel>
-        <TabsPanel value="automation" className="h-full">
-          <div className="h-full">
-            <AutomationCanvas
-              key={version}
-              className="h-full"
-              workflow={workflow}
-              columns={sheet.columns}
-              selection={canvasSelection}
-              onSelectionChange={setCanvasSelection}
-              onChange={(next) => changeWorkflow(next)}
-              run={flowRun}
-              runDisabledReason={runDisabledReason}
-              onRun={() => runFlow()}
-              onPause={flow.pause}
-              onResume={flow.resume}
-              onStop={flow.stop}
-            />
-          </div>
-        </TabsPanel>
-      </main>
+        )}
+      </div>
 
       <SettingsPanel
         open={panelOpen}
