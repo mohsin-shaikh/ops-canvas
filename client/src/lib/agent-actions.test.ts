@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { CellRef, CellUpdate, OpsGridHandle, Sheet } from "../types/workspace"
 import { createAgentRunner, selectionTargets, type RunnerJob } from "./agent-actions"
 
+const columns: Sheet["columns"] = [
+  { key: "a", label: "A", type: "text", width: 1 },
+  { key: "b", label: "B", type: "text", width: 1 },
+]
 const targets: CellRef[] = [
   { rowId: "1", columnKey: "a" },
   { rowId: "1", columnKey: "b" },
@@ -9,20 +13,56 @@ const targets: CellRef[] = [
 ]
 const reply: CellUpdate[] = targets.map((cell, i) => ({ ...cell, value: `v${i}` }))
 
-function setup(respond: () => Promise<Response> = async () => Response.json(reply)) {
+function fakeStream() {
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  const cancel = vi.fn()
+  const body = new ReadableStream<Uint8Array>({ start: (c) => void (controller = c), cancel })
+  const raw = (text: string) => controller.enqueue(new TextEncoder().encode(text))
+  const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+  return {
+    response: new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    cancel,
+    cells: (...updates: unknown[]) => raw(updates.map((u) => frame("cell-update", u)).join("")),
+    done: () => raw(frame("done", {})),
+    error: (error: string) => raw(frame("error", { error })),
+    close: () => controller.close(),
+    fail: () => controller.error(new Error("socket")),
+  }
+}
+
+function setup({ respond, sheet }: { respond?: () => Promise<Response>; sheet?: Partial<Sheet> } = {}) {
+  const stream = fakeStream()
   const applied: CellUpdate[] = []
+  let rows: Sheet["rows"] = sheet?.rows ?? [
+    { id: "1", cells: { a: "old", b: "" } },
+    { id: "2", cells: { a: "", b: "" } },
+    { id: "3", cells: { a: "", b: "" } },
+  ]
   let job!: RunnerJob
   const grid: OpsGridHandle = {
-    applyUpdate: (update) => void applied.push(update),
+    applyUpdate: (update) => {
+      applied.push(update)
+      rows = rows.map((row) =>
+        row.id === update.rowId
+          ? { ...row, cells: { ...row.cells, [update.columnKey]: update.value } }
+          : row
+      )
+    },
     select: () => {},
     clearSelection: () => {},
     focusCell: () => {},
   }
-  const request = vi.fn(respond)
+  const request = vi.fn(respond ?? (async () => stream.response))
   vi.stubGlobal("fetch", request)
-  const runner = createAgentRunner({ getGrid: () => grid, onChange: (next) => (job = next) })
-  const start = () => runner.start({ prompt: "go", rows: [], targets })
-  return { runner, start, applied, request, job: () => job }
+  const runner = createAgentRunner({
+    getGrid: () => grid,
+    getRows: () => rows,
+    onChange: (next) => (job = next),
+  })
+  const start = (cells = targets) =>
+    runner.start({ prompt: "go", rows, columns: sheet?.columns ?? columns, targets: cells })
+  const init = () => (request.mock.calls[0] as unknown as [string, RequestInit])[1]
+  return { runner, start, stream, applied, request, init, job: () => job, setRows: (next: Sheet["rows"]) => (rows = next) }
 }
 
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms)
@@ -34,77 +74,235 @@ afterEach(() => {
 })
 
 describe("agent runner", () => {
-  it("applies updates one at a time and refuses a second job", async () => {
-    const { start, applied, job, request } = setup()
+  it("applies cells as they arrive and refuses a second job", async () => {
+    const { start, stream, applied, job, request } = setup()
     expect(start()).toBe(true)
     expect(start()).toBe(false)
     await tick()
-    expect(applied).toHaveLength(1)
+    expect(job()).toMatchObject({ status: "thinking", filled: 0, total: 3 })
+    stream.cells(reply[0])
+    await tick()
+    expect(applied).toEqual([reply[0]])
     expect(job()).toMatchObject({ status: "running", filled: 1, total: 3 })
-    await tick(180)
+    await tick(1000)
+    stream.cells(reply[1])
+    await tick()
     expect(applied).toHaveLength(2)
-    await tick(180)
+    stream.cells(reply[2])
+    stream.done()
+    await tick(179)
+    expect(applied).toHaveLength(2)
+    await tick(1)
     expect(applied).toEqual(reply)
-    expect(job()).toMatchObject({ status: "done", filled: 3, total: 3 })
+    expect(job()).toMatchObject({ status: "done", filled: 3, total: 3, missing: 0 })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
-  it("pauses and resumes, including while waiting for the server", async () => {
-    const { runner, start, applied, job } = setup()
+  it("sends only targeted rows and columns", async () => {
+    const { start, init } = setup()
+    start([targets[0]!])
+    await tick()
+    expect(JSON.parse(init().body as string)).toEqual({
+      prompt: "go",
+      rows: [{ id: "1", cells: { a: "old", b: "" } }],
+      targetRowIds: ["1"],
+      targetColumnKeys: ["a"],
+      columns: [{ key: "a", label: "A", type: "text" }],
+    })
+  })
+
+  it("pauses before the first cell and mid-stream, keeping what arrives", async () => {
+    const { runner, start, stream, applied, job, init, request } = setup()
     start()
     runner.pause()
+    await tick()
+    stream.cells(reply[0], reply[1])
     await tick(1000)
     expect(applied).toHaveLength(0)
     expect(job()).toMatchObject({ status: "paused", total: 3 })
     runner.resume()
-    await tick(180)
     expect(applied).toHaveLength(1)
     runner.pause()
+    stream.cells(reply[2])
     await tick(1000)
     expect(applied).toHaveLength(1)
+    expect(init().signal?.aborted).toBe(false)
+    runner.resume()
+    stream.done()
+    await tick(360)
+    expect(applied).toEqual(reply)
+    expect(job().status).toBe("done")
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it("pauses after the stream ended with cells still queued", async () => {
+    const { runner, start, stream, applied, job } = setup()
+    start()
+    await tick()
+    stream.cells(...reply)
+    stream.done()
+    await tick()
+    runner.pause()
+    await tick(5000)
+    expect(applied).toHaveLength(1)
+    expect(job().status).toBe("paused")
     runner.resume()
     await tick(360)
+    expect(applied).toEqual(reply)
     expect(job().status).toBe("done")
   })
 
-  it("stops and aborts the request", async () => {
-    const { runner, start, applied, job, request } = setup()
+  it("stops: aborts, cancels and applies nothing more", async () => {
+    const { runner, start, stream, applied, job, init } = setup()
     start()
     await tick()
+    stream.cells(reply[0], reply[1])
+    await tick()
     runner.stop()
+    expect(init().signal?.aborted).toBe(true)
+    stream.cells(reply[2])
     await tick(1000)
     expect(applied).toHaveLength(1)
     expect(job().status).toBe("idle")
-    const init = (request.mock.calls[0] as unknown as [string, RequestInit])[1]
-    expect(init.signal?.aborted).toBe(true)
+    expect(stream.cancel).toHaveBeenCalled()
   })
 
-  it("skips cells the user edits during the job", async () => {
-    const { runner, start, applied, job } = setup()
+  it("ignores a stale stream after a new job starts", async () => {
+    const first = fakeStream()
+    const second = fakeStream()
+    const responses = [first.response, second.response]
+    const { runner, start, applied } = setup({ respond: async () => responses.shift()! })
+    start()
+    await tick()
+    runner.stop()
+    start()
+    await tick()
+    first.cells(reply[0])
+    second.cells(reply[1])
+    await tick(1000)
+    expect(applied).toEqual([reply[1]])
+  })
+
+  it("skips cells the user edits, whether or not a value arrives", async () => {
+    const { runner, start, stream, applied, job } = setup()
     start()
     runner.noteUserEdit(targets[1]!)
-    await tick(1000)
-    expect(applied.map((u) => u.value)).toEqual(["v0", "v2"])
-    expect(job()).toMatchObject({ status: "done", filled: 2, total: 2, skipped: 1 })
-  })
-
-  it("drops updates outside the targets and malformed entries", async () => {
-    const { start, applied, job } = setup(async () =>
-      Response.json([{ rowId: "2", columnKey: "b", value: "no" }, { rowId: "1" }, null, reply[0]])
-    )
-    start()
+    runner.noteUserEdit(targets[2]!)
+    await tick()
+    stream.cells(reply[0], reply[1])
+    stream.done()
     await tick(1000)
     expect(applied).toEqual([reply[0]])
-    expect(job()).toMatchObject({ status: "done", total: 1 })
+    expect(job()).toMatchObject({ status: "done", filled: 1, total: 1, skipped: 2, missing: 0 })
+  })
+
+  it("counts targets that got no value, dropping bad and repeated updates", async () => {
+    const { start, stream, applied, job } = setup()
+    start()
+    await tick()
+    stream.cells({ rowId: "2", columnKey: "b", value: "no" }, { rowId: "1" }, null, reply[0], {
+      ...reply[0]!,
+      value: "again",
+    })
+    stream.done()
+    await tick(1000)
+    expect(applied).toEqual([reply[0]])
+    expect(job()).toMatchObject({ status: "done", filled: 1, total: 3, missing: 2 })
+  })
+
+  it.each([
+    ["an error event", (s: ReturnType<typeof fakeStream>) => s.error("Model overloaded"), "Model overloaded"],
+    ["a cut-off stream", (s: ReturnType<typeof fakeStream>) => s.close(), "The agent's reply was cut off."],
+    ["a dropped connection", (s: ReturnType<typeof fakeStream>) => s.fail(), "The agent's reply was cut off."],
+  ])("applies queued cells and then reports %s", async (_name, finish, message) => {
+    const { start, stream, applied, job } = setup()
+    start()
+    await tick()
+    stream.cells(reply[0], reply[1])
+    await tick()
+    finish(stream)
+    await tick()
+    expect(job().status).toBe("running")
+    await tick(1000)
+    expect(applied).toEqual(reply.slice(0, 2))
+    expect(job()).toMatchObject({ status: "error", error: message, filled: 2, missing: 0 })
+    expect(start()).toBe(true)
+  })
+
+  it("records old values as of each write", async () => {
+    const { runner, start, stream, setRows } = setup()
+    start()
+    await tick()
+    runner.pause()
+    stream.cells(reply[0], reply[1])
+    stream.done()
+    await tick()
+    setRows([
+      { id: "1", cells: { a: "changed", b: "was" } },
+      { id: "2", cells: { a: "", b: "" } },
+    ])
+    runner.resume()
+    await tick(1000)
+    expect(runner.history()).toEqual([
+      { ...targets[0], oldValue: "changed", newValue: "v0" },
+      { ...targets[1], oldValue: "was", newValue: "v1" },
+    ])
+    runner.dismiss()
+    expect(runner.history()).toHaveLength(2)
+    start()
+    expect(runner.history()).toHaveLength(0)
+    await tick()
+    runner.reset()
+    expect(runner.history()).toHaveLength(0)
+  })
+
+  it.each([
+    ["boolean", "YES", "true"],
+    ["boolean", "1", "true"],
+    ["boolean", "False", "false"],
+    ["boolean", "no", "false"],
+    ["boolean", "0", "false"],
+    ["boolean", "maybe", undefined],
+    ["currency", "$1,234.50", "1234.50"],
+    ["currency", "-$5", "-5"],
+    ["number", "12,000", "12000"],
+    ["number", "1,2", "1,2"],
+    ["currency", "about $5", "about $5"],
+    ["text", "$1,000", "$1,000"],
+  ] as const)("normalizes %s %s", async (type, value, result) => {
+    const { start, stream, applied } = setup({
+      sheet: { columns: [{ key: "a", label: "A", type, width: 1 }] },
+    })
+    start([targets[0]!])
+    await tick()
+    stream.cells({ ...targets[0], value })
+    stream.done()
+    await tick()
+    expect(applied.map((u) => u.value)).toEqual(result === undefined ? [] : [result])
+  })
+
+  it("speeds up to clear a large backlog", async () => {
+    const rows = Array.from({ length: 5000 }, (_, i) => ({ id: `${i}`, cells: { a: "" } }))
+    const { start, stream, applied, job } = setup({ sheet: { rows } })
+    const cells = rows.map((row) => ({ rowId: row.id, columnKey: "a" }))
+    start(cells)
+    await tick()
+    stream.cells(...cells.map((cell) => ({ ...cell, value: "x" })))
+    stream.done()
+    await tick()
+    expect(applied.length).toBeLessThan(5000)
+    await tick(20_000)
+    expect(applied).toHaveLength(5000)
+    expect(job()).toMatchObject({ status: "done", filled: 5000 })
   })
 
   it.each([
     [async () => Response.json({ error: "Prompt too long" }, { status: 400 }), "Prompt too long"],
     [async () => new Response("", { status: 500 }), "Agent server error (500)"],
     [async () => Promise.reject(new TypeError("failed")), "Can't reach the agent server"],
-    [async () => Response.json({ updates: [] }), "unexpected response"],
-  ])("reports errors readably", async (respond, message) => {
-    const { start, job } = setup(respond)
+    [async () => Response.json([]), "unexpected response"],
+  ])("reports request errors readably", async (respond, message) => {
+    const { start, job } = setup({ respond })
     start()
     await tick(1000)
     expect(job().status).toBe("error")
@@ -114,14 +312,7 @@ describe("agent runner", () => {
 })
 
 it("targets selected cells, or the empty cells of selected rows", () => {
-  const sheet: Sheet = {
-    name: "s",
-    columns: [
-      { key: "a", label: "A", type: "text", width: 1 },
-      { key: "b", label: "B", type: "text", width: 1 },
-    ],
-    rows: [{ id: "1", cells: { a: "x", b: "" } }],
-  }
+  const sheet: Sheet = { name: "s", columns, rows: [{ id: "1", cells: { a: "x", b: "" } }] }
   expect(selectionTargets(sheet, { rowIds: ["1"], cells: [] })).toEqual([{ rowId: "1", columnKey: "b" }])
   expect(selectionTargets(sheet, { rowIds: ["1"], cells: [targets[0]!] })).toEqual([targets[0]])
 })

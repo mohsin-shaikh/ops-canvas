@@ -82,9 +82,7 @@ export function AgentBar(props: AgentBarProps) {
                 {job.filled} / {job.total} cells filled
               </span>
             )}
-            {job.status === "done" && job.total === 0 && !job.skipped && (
-              <span>No changes for the selected cells.</span>
-            )}
+            {job.missing > 0 && <span>{job.missing} got no value</span>}
             {job.skipped > 0 && <span>{job.skipped} skipped (edited by you)</span>}
             {active ? (
               <>

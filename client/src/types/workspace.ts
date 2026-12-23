@@ -58,6 +58,14 @@ export interface AgentFillRequest {
   rows: OpsRow[]
   targetRowIds: string[]
   targetColumnKeys: string[]
+  /** Labels and types of the target columns, so values fit the column. */
+  columns?: { key: string; label: string; type: ColumnType }[]
+}
+
+/** One applied agent write, recorded so it can be undone later. */
+export interface CellChange extends CellRef {
+  oldValue: string
+  newValue: string
 }
 
 export type AgentJobStatus = "idle" | "thinking" | "running" | "paused" | "done" | "error"

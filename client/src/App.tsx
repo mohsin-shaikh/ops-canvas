@@ -39,9 +39,15 @@ export function App() {
   const [importError, setImportError] = useState("")
   const gridRef = useRef<OpsGridHandle>(null)
   const imports = useRef(0)
+  // Rows as of the latest write, which can be ahead of the last render.
+  const rowsRef = useRef(sheet.rows)
   const [files] = useState(createFileInputController)
   const [runner] = useState(() =>
-    createAgentRunner({ getGrid: () => gridRef.current, onChange: setJob })
+    createAgentRunner({
+      getGrid: () => gridRef.current,
+      getRows: () => rowsRef.current,
+      onChange: setJob,
+    })
   )
   useEffect(() => () => runner.stop(), [runner])
 
@@ -56,6 +62,7 @@ export function App() {
       runner.reset()
       setSelection(noSelection)
       setImportError("")
+      rowsRef.current = next.rows
       setDocument((current) => ({ sheet: next, version: current.version + 1 }))
       setView("grid")
     } catch (error) {
@@ -71,7 +78,7 @@ export function App() {
   }
 
   function run(prompt: string, cells: CellRef[]) {
-    runner.start({ prompt, rows: sheet.rows, targets: cells })
+    runner.start({ prompt, rows: rowsRef.current, columns: sheet.columns, targets: cells })
   }
 
   function ask(prompt: string) {
@@ -191,6 +198,7 @@ export function App() {
               selection={selection}
               onSelectionChange={setSelection}
               onRowsChange={(rows, update, source) => {
+                rowsRef.current = rows
                 if (source === "user") runner.noteUserEdit(update)
                 setDocument((current) => ({ ...current, sheet: { ...current.sheet, rows } }))
               }}
@@ -218,7 +226,7 @@ export function App() {
           onPause={runner.pause}
           onResume={runner.resume}
           onStop={runner.stop}
-          onDismiss={runner.reset}
+          onDismiss={runner.dismiss}
         />
       </main>
     </Tabs>

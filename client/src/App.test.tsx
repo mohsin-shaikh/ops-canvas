@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { StrictMode, useImperativeHandle } from "react"
+import { StrictMode, useImperativeHandle, useRef } from "react"
 import { afterEach, expect, it, vi } from "vitest"
 import { App } from "./App"
 import type { OpsGridHandle, OpsGridProps } from "./types/workspace"
@@ -8,13 +8,16 @@ import type { OpsGridHandle, OpsGridProps } from "./types/workspace"
 // The grid is covered by its own tests; this one records what the shell asks of it.
 vi.mock("./components/ops-grid/ops-grid", () => ({
   OpsGrid: ({ ref, rows, onRowsChange, onSelectionChange }: OpsGridProps & { ref: React.Ref<OpsGridHandle> }) => {
+    const latest = useRef(rows)
+    latest.current = rows
     useImperativeHandle(ref, () => ({
       applyUpdate(update) {
-        const next = rows.map((row) =>
+        const next = latest.current.map((row) =>
           row.id === update.rowId
             ? { ...row, cells: { ...row.cells, [update.columnKey]: update.value } }
             : row
         )
+        latest.current = next
         onRowsChange(next, update, "agent")
       },
       select: (cells) => onSelectionChange({ rowIds: [], cells }),
@@ -49,11 +52,18 @@ const app = () =>
     </StrictMode>
   )
 
+const eventStream = (updates: object[]) =>
+  new Response(
+    updates.map((u) => `event: cell-update\ndata: ${JSON.stringify(u)}\n\n`).join("") +
+      "event: done\ndata: {}\n\n",
+    { headers: { "content-type": "text/event-stream" } }
+  )
+
 it("runs an instruction from the palette on all empty cells", async () => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async () =>
-      Response.json([
+      eventStream([
         { rowId: "row-1", columnKey: "category", value: "Escalate" },
         { rowId: "row-2", columnKey: "category", value: "Remind" },
       ])
@@ -64,7 +74,8 @@ it("runs an instruction from the palette on all empty cells", async () => {
   await user.keyboard("{Control>}k{/Control}")
   await waitFor(() => expect(document.activeElement?.getAttribute("role")).toBe("combobox"))
   await user.keyboard("triage these{Enter}")
-  await waitFor(() => expect(screen.getByText("2 / 2 cells filled")).toBeTruthy())
+  await waitFor(() => expect(screen.getByText(/^2 \/ \d+ cells filled$/)).toBeTruthy())
+  expect(screen.getByText(/got no value$/)).toBeTruthy()
   expect(screen.getByTestId("grid").textContent).toContain("Escalate")
   expect(screen.getByTestId("grid").textContent).toContain("Remind")
 })

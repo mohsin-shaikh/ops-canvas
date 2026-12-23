@@ -1,7 +1,26 @@
 import type { AgentFillRequest, CellUpdate, OpsRow } from "./types.js"
 
-/** Turns a fill request into cell updates. Swap implementations freely. */
-export type Generate = (req: AgentFillRequest) => Promise<CellUpdate[]>
+/**
+ * Turns a fill request into cell updates, one at a time as they are ready.
+ * Implementations must stop when `signal` aborts (the client went away).
+ */
+export type Generate = (req: AgentFillRequest, signal: AbortSignal) => AsyncIterable<CellUpdate>
+
+/** Resolves true after `ms`, or false early if the signal aborts first. */
+function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve(false)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort)
+      resolve(true)
+    }, ms)
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+}
 
 const DEFAULT_FLAG_THRESHOLD = 5000
 const MOCK_DELAY_MS = 600
@@ -113,8 +132,8 @@ function flag(row: OpsRow, threshold: number): string {
  * Deterministic stand-in for an LLM. Output order: row order, then column order.
  * Only target rows and target columns that exist in the data produce updates.
  */
-export const mockGenerate: Generate = async (req) => {
-  await new Promise((resolve) => setTimeout(resolve, MOCK_DELAY_MS))
+export const mockGenerate: Generate = async function* (req, signal) {
+  if (!(await sleep(MOCK_DELAY_MS, signal))) return
 
   const knownKeys = new Set<string>()
   for (const row of req.rows) for (const key of Object.keys(row.cells)) knownKeys.add(key)
@@ -122,19 +141,18 @@ export const mockGenerate: Generate = async (req) => {
   const columns = [...new Set(req.targetColumnKeys)].filter((key) => knownKeys.has(key))
   const targetRowIds = new Set(req.targetRowIds)
   const threshold = parseFlagThreshold(req.prompt)
-  const updates: CellUpdate[] = []
 
   for (const row of req.rows) {
     if (!targetRowIds.has(row.id)) continue
     for (const columnKey of columns) {
+      if (signal.aborted) return
       const n = norm(columnKey)
       let value: string | null = null
       if (n.includes("category")) value = categorize(row)
       else if (n.includes("follow") || n.includes("action")) value = nextAction(row)
       else if (n.includes("flag")) value = flag(row, threshold)
       else if ((row.cells[columnKey] ?? "").trim() === "") value = "Needs review"
-      if (value !== null) updates.push({ rowId: row.id, columnKey, value })
+      if (value !== null) yield { rowId: row.id, columnKey, value }
     }
   }
-  return updates
 }
