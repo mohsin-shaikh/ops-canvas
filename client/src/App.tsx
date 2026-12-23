@@ -98,6 +98,8 @@ const maxCanvasUndo = 100
 /** How long a message with an Undo stays. */
 const undoMs = 8000
 
+const sourceUrl = "https://github.com/mohsin-shaikh/ops-canvas"
+
 const rowCount = (n: number) => `${n} ${n === 1 ? "row" : "rows"}`
 const changeCount = (n: number) => `${n} ${n === 1 ? "change" : "changes"}`
 
@@ -1150,6 +1152,16 @@ export function App({ stepMs, mutationMs, settingMs }: AppProps = {}) {
           ))}
         </TabsList>
         <div className="ml-auto flex items-center gap-2">
+          {/* The AGPL asks anyone hosting a modified version to offer its source: point this at yours. */}
+          <a
+            href={sourceUrl}
+            target="_blank"
+            rel="noreferrer"
+            title="Source code on GitHub, licensed under AGPL-3.0"
+            className="rounded-md px-1.5 text-muted hover:text-ink hover:underline"
+          >
+            Source
+          </a>
           <CommandBar
             commands={commands}
             rows={rowCommands}

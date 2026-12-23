@@ -120,6 +120,11 @@ const eventStream = (updates: object[]) =>
     { headers: { "content-type": "text/event-stream" } }
   )
 
+it("links to its source code", () => {
+  app()
+  expect(screen.getByRole("link", { name: "Source" }).getAttribute("href")).toMatch(/^https:\/\/github\.com\//)
+})
+
 it("runs an instruction from the palette on all empty cells", async () => {
   vi.stubGlobal(
     "fetch",
