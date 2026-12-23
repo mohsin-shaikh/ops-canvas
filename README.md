@@ -2,6 +2,8 @@
 
 A spreadsheet, timeline and automation canvas for operations work, with an agent that edits all three. Ask it to categorize rows, move follow-ups or add a step to a flow, then review, approve or undo what it did.
 
+![One prompt fills the Category, Follow-Up Action and Flagged columns for ten invoices, then all 30 changes are approved](docs/demo.gif)
+
 - `client/`: React, Vite, Tailwind and UI SDK
 - `server/`: Hono API that calls the model
 
