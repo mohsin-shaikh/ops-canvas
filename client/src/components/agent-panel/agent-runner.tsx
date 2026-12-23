@@ -2,22 +2,35 @@ import { Button } from "@ui-sdk/react/button"
 import { Input } from "@ui-sdk/react/input"
 import { useState } from "react"
 import { isJobActive, type JobKind, type RunnerJob } from "../../lib/agent-actions"
+import { isFlowActive } from "../../lib/flow-runner"
+import type { FlowRun } from "../../types/workflow"
 
 export interface AgentBarProps {
   job: RunnerJob
   /** Which tab's instruction is being typed. */
   mode: JobKind
   visible: boolean
-  /** Cells to fill, or blocks to schedule. */
+  /** Cells to fill, blocks to schedule, or steps on the canvas. */
   targetCount: number
-  /** Selected blocks; 0 on the timeline means all of them. */
+  /** Selected blocks or steps; 0 on the timeline means all of them. */
   selectedCount: number
   pendingCount: number
   canUndo: boolean
+  /** A running flow holds back prompts, and its fills are controlled as part of it. */
+  flow: FlowRun
+  /** Off where the canvas toolbar already controls the flow. */
+  showFlow: boolean
+  canUndoCanvas: boolean
+  /** Cmd+Z would take back a canvas change rather than a run. */
+  canvasUndoNext: boolean
   /** Result of the last review action, shown briefly. */
   notice: string
   onApproveAll(): void
   onUndo(): void
+  onUndoCanvas(): void
+  onPauseFlow(): void
+  onResumeFlow(): void
+  onStopFlow(): void
   onRun(prompt: string): void
   onPause(): void
   onResume(): void
@@ -38,16 +51,17 @@ export const undoShortcut = isMac ? "⌘Z" : "Ctrl+Z"
 const placeholders: Record<JobKind, string> = {
   fill: "Categorize these rows, flag anything over $5,000, and draft a follow-up action",
   timeline: "Push all overdue follow-ups from today to Thursday",
+  workflow: "Add a filter for amounts over $10,000 before the Slack alert",
 }
 
 // Announced on status changes only, so filling doesn't read out every cell.
 function announcement({ kind, status, filled, total, note }: RunnerJob) {
-  const timeline = kind === "timeline"
+  const changes = kind !== "fill"
   if (status === "thinking") return "Agent is working."
-  if (status === "running") return timeline ? `Applying ${count(total, "change")}.` : `Filling ${cells(total)}.`
+  if (status === "running") return changes ? `Applying ${count(total, "change")}.` : `Filling ${cells(total)}.`
   if (status === "paused") return "Agent paused."
   if (status === "done")
-    return note ?? `Done. ${filled} of ${total} ${timeline ? "changes applied" : "cells filled"}.`
+    return note ?? `Done. ${filled} of ${total} ${changes ? "changes applied" : "cells filled"}.`
   return ""
 }
 
@@ -61,12 +75,21 @@ export function AgentBar(props: AgentBarProps) {
   const [drafts, setDrafts] = useState({
     fill: { text: "", submitted: false },
     timeline: { text: "", submitted: false },
+    workflow: { text: "", submitted: false },
   })
   const { text: prompt, submitted } = drafts[mode]
   const setDraft = (text: string, submitted: boolean) =>
     setDrafts((current) => ({ ...current, [mode]: { text, submitted } }))
   const active = isJobActive(job)
-  const review = pendingCount > 0 || canUndo || notice !== ""
+  const flowing = isFlowActive(props.flow)
+  // An empty canvas can still be asked for its first step.
+  const blocked = active || flowing || (mode !== "workflow" && !targetCount)
+  const review = pendingCount > 0 || canUndo || props.canUndoCanvas || notice !== ""
+  const undoHint = (
+    <kbd aria-hidden="true" className="font-sans font-normal text-muted">
+      {undoShortcut}
+    </kbd>
+  )
 
   return (
     <>
@@ -90,7 +113,7 @@ export function AgentBar(props: AgentBarProps) {
             className="flex items-center gap-2"
             onSubmit={(event) => {
               event.preventDefault()
-              if (active || !targetCount || !prompt.trim()) return
+              if (blocked || !prompt.trim()) return
               setDraft(prompt, true)
               props.onRun(prompt.trim())
             }}
@@ -105,7 +128,7 @@ export function AgentBar(props: AgentBarProps) {
             />
             <Button
               type="submit"
-              disabled={active || !targetCount || !prompt.trim()}
+              disabled={blocked || !prompt.trim()}
               className={`${button} border-accent! bg-accent! text-white disabled:border-line! disabled:bg-canvas! disabled:text-muted`}
             >
               Run
@@ -115,7 +138,11 @@ export function AgentBar(props: AgentBarProps) {
             <span>
               {mode === "fill"
                 ? `${cells(targetCount)} selected`
-                : selectedCount
+                : mode === "workflow"
+                  ? selectedCount
+                    ? `${count(selectedCount, "step")} selected`
+                    : count(targetCount, "step")
+                  : selectedCount
                   ? `${count(selectedCount, "block")} selected`
                   : `All ${count(targetCount, "block")}`}
             </span>
@@ -123,13 +150,30 @@ export function AgentBar(props: AgentBarProps) {
             {job.status === "thinking" && <span>Waiting for the agent…</span>}
             {job.status !== "idle" && job.status !== "thinking" && job.total > 0 && (
               <span className="tabular-nums text-ink">
-                {job.filled} / {job.total} {job.kind === "timeline" ? "changes applied" : "cells filled"}
+                {job.filled} / {job.total} {job.kind === "fill" ? "cells filled" : "changes applied"}
               </span>
             )}
             {job.note && <span className="text-ink">{job.note}</span>}
             {job.missing > 0 && <span>{job.missing} got no value</span>}
             {job.skipped > 0 && <span>{job.skipped} skipped (edited by you)</span>}
-            {active ? (
+            {flowing ? (
+              props.showFlow && (
+                <>
+                  <span className="text-ink tabular-nums">
+                    Flow {props.flow.status}, {props.flow.done} / {props.flow.total} steps
+                  </span>
+                  <Button
+                    className={button}
+                    onClick={props.flow.status === "paused" ? props.onResumeFlow : props.onPauseFlow}
+                  >
+                    {props.flow.status === "paused" ? "Resume" : "Pause"}
+                  </Button>
+                  <Button className={button} onClick={props.onStopFlow}>
+                    Stop
+                  </Button>
+                </>
+              )
+            ) : active ? (
               <>
                 <Button className={button} onClick={job.status === "paused" ? props.onResume : props.onPause}>
                   {job.status === "paused" ? "Resume" : "Pause"}
@@ -161,12 +205,24 @@ export function AgentBar(props: AgentBarProps) {
                   Approve all
                 </Button>
               )}
+              {props.canUndoCanvas && (
+                <Button
+                  className={button}
+                  aria-keyshortcuts={props.canvasUndoNext ? "Meta+Z Control+Z" : undefined}
+                  onClick={props.onUndoCanvas}
+                >
+                  Undo canvas change
+                  {props.canvasUndoNext && undoHint}
+                </Button>
+              )}
               {canUndo && (
-                <Button className={button} aria-keyshortcuts="Meta+Z Control+Z" onClick={props.onUndo}>
+                <Button
+                  className={button}
+                  aria-keyshortcuts={props.canvasUndoNext ? undefined : "Meta+Z Control+Z"}
+                  onClick={props.onUndo}
+                >
                   Undo last run
-                  <kbd aria-hidden="true" className="font-sans font-normal text-muted">
-                    {undoShortcut}
-                  </kbd>
+                  {!props.canvasUndoNext && undoHint}
                 </Button>
               )}
             </div>

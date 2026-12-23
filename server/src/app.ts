@@ -11,6 +11,8 @@ import {
 } from "./timeline.js"
 import { isRecord, isStringArray, parseColumns, parseRows } from "./validate.js"
 import type { AgentFillRequest } from "./types.js"
+import { mockGenerateWorkflow } from "./workflow-mock.js"
+import { cleanWorkflowMutations, validateWorkflowRequest, type GenerateWorkflow } from "./workflow.js"
 
 const MAX_TARGET_CELLS = 5000
 
@@ -48,7 +50,11 @@ function validateFillRequest(body: unknown): AgentFillRequest | string {
  * Builds the HTTP app around a Generate. Tests pass a fake Generate and call
  * app.request() without listening on a port.
  */
-export function createApp(generate: Generate, generateTimeline: GenerateTimeline = mockGenerateTimeline) {
+export function createApp(
+  generate: Generate,
+  generateTimeline: GenerateTimeline = mockGenerateTimeline,
+  generateWorkflow: GenerateWorkflow = mockGenerateWorkflow,
+) {
   const app = new Hono()
 
   app.use("/api/*", cors({ origin: "http://localhost:5173" }))
@@ -121,6 +127,36 @@ export function createApp(generate: Generate, generateTimeline: GenerateTimeline
       const message = err instanceof Error ? err.message : "Unknown error"
       console.error("agent-timeline failed:", message)
       return c.json({ error: `Agent timeline failed: ${message}` }, 502)
+    } finally {
+      c.req.raw.signal.removeEventListener("abort", abort)
+    }
+  })
+
+  app.post("/api/agent-workflow", async (c) => {
+    let body: unknown
+    try {
+      body = await c.req.json()
+    } catch {
+      return c.json({ error: "Request body must be valid JSON." }, 400)
+    }
+
+    const parsed = validateWorkflowRequest(body)
+    if (typeof parsed === "string") return c.json({ error: parsed }, 400)
+
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    c.req.raw.signal.addEventListener("abort", abort, { once: true })
+
+    try {
+      const mutations = await generateWorkflow(parsed, controller.signal)
+      return c.json(cleanWorkflowMutations(mutations, parsed))
+    } catch (err) {
+      if (controller.signal.aborted) return c.json({ error: "Request was cancelled." }, 408)
+      // Readable problems with the command itself, such as an unrecognized command.
+      if (err instanceof RequestError) return c.json({ error: err.message }, 400)
+      const message = err instanceof Error ? err.message : "Unknown error"
+      console.error("agent-workflow failed:", message)
+      return c.json({ error: `Agent workflow failed: ${message}` }, 502)
     } finally {
       c.req.raw.signal.removeEventListener("abort", abort)
     }

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { downloadCsv, parseCsv, sheetToCsv } from "./csv"
+import { downloadCsv, normalizeCell, parseCsv, sheetFromRecords, sheetToCsv, splitRecords } from "./csv"
 import type { Sheet } from "../types/workspace"
 
 const col = (sheet: Sheet, key: string) => sheet.columns.find((c) => c.key === key)!
@@ -433,5 +433,34 @@ describe("imported schedule", () => {
   it("snaps weekend dates and odd durations to the timeline's grid", () => {
     const { rows } = parseCsv("Name,Scheduled Date,Duration (hours)\nA,2026-12-26,1.3\n")
     expect(rows[0]).toMatchObject({ scheduledDate: "2026-12-28", durationHours: 1.5 })
+  })
+})
+
+describe("splitRecords and normalizeCell", () => {
+  it("splits on a given delimiter and keeps quoted delimiters", () => {
+    expect(splitRecords('a\tb\t"c\td"\n', "\t")).toEqual([["a", "b", "c\td"]])
+  })
+
+  it("in lenient mode, opens quoted cells only at the start of a cell and keeps unbalanced quotes literal", () => {
+    expect(splitRecords('5" pipe\tx\n', "\t", true)).toEqual([['5" pipe', "x"]])
+    expect(splitRecords('"open\tx\n', "\t", true)).toEqual([['"open', "x"]])
+  })
+
+  it("normalises values to a column type the way parseCsv does", () => {
+    expect(normalizeCell(" $1,234.50 ", "currency")).toBe("1234.50")
+    expect(normalizeCell("(20)", "number")).toBe("-20")
+    expect(normalizeCell("Yes", "boolean")).toBe("true")
+    expect(normalizeCell("maybe", "boolean")).toBe("maybe")
+    expect(normalizeCell("TBD", "number")).toBe("TBD")
+    expect(normalizeCell("007", "number")).toBe("007")
+    expect(normalizeCell("anything", "text")).toBe("anything")
+  })
+
+  it("exposes sheetFromRecords with the same inference as parseCsv", () => {
+    const records = [
+      ["Customer", "Amount"],
+      ["Acme", "$1,200"],
+    ]
+    expect(sheetFromRecords(records, "x")).toEqual(parseCsv("Customer,Amount\nAcme,\"$1,200\"\n", "x"))
   })
 })

@@ -29,7 +29,7 @@ vi.mock("./components/ops-grid/ops-grid", () => ({
       },
       select: (cells) => onSelectionChange({ rowIds: [], cells }),
       clearSelection: () => onSelectionChange({ rowIds: [], cells: [] }),
-      focusCell: () => {},
+      focusCell: (cell) => focused.push(cell.rowId),
     }))
     const edit = (rowId: string, columnKey: string, value: string) => {
       const next = latest.current.map((row) =>
@@ -48,6 +48,8 @@ vi.mock("./components/ops-grid/ops-grid", () => ({
     )
   },
 }))
+
+const focused: string[] = []
 
 const targets = [
   { rowId: "row-1", columnKey: "category" },
@@ -71,6 +73,11 @@ vi.mock("./components/action-timeline/action-timeline", () => ({
   ),
 }))
 
+globalThis.ResizeObserver = class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
 HTMLElement.prototype.showPopover = function () {}
 HTMLElement.prototype.hidePopover = function () {}
 Element.prototype.getAnimations = () => []
@@ -83,6 +90,10 @@ document.head.append(
   })
 )
 
+// The SDK keeps an empty alert of its own on the page for announcements.
+const appAlert = () =>
+  screen.queryAllByRole("alert").find((el) => !el.hasAttribute("data-ui-sdk-announcer"))
+
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
@@ -91,7 +102,7 @@ afterEach(() => {
 const app = () =>
   render(
     <StrictMode>
-      <App />
+      <App stepMs={0} mutationMs={0} />
     </StrictMode>
   )
 
@@ -134,11 +145,15 @@ it("imports a CSV dropped on the page and reports a wrong file type", async () =
     })
   }
   await drop(new File(["x"], "photo.png", { type: "image/png" }))
-  expect((await screen.findByRole("alert")).textContent).toContain("photo.png isn't a .csv file")
+  await waitFor(() => expect(appAlert()?.textContent).toContain("photo.png isn't a .csv file"))
   await drop(new File(["Name,Total\nAcme,5\n"], "new.csv", { type: "text/csv" }))
   await waitFor(() => expect(screen.getByTitle(/new/)).toBeTruthy())
   expect(screen.getByTestId("grid").textContent).toContain("Acme")
-  expect(screen.queryByRole("alert")).toBeNull()
+  expect(appAlert()).toBeUndefined()
+  expect(screen.getAllByText("Loaded new.csv").length).toBeGreaterThan(0)
+  await userEvent.click(button("Undo"))
+  expect(screen.getByTitle("Overdue invoices")).toBeTruthy()
+  expect(text("grid")).not.toContain("Acme")
 })
 
 const fillReply = [
@@ -279,4 +294,179 @@ it("asks the timeline agent from the palette on that tab, and keeps prompts per 
   expect(request.mock.calls[0]![0]).toBe("/api/agent-timeline")
   await user.click(screen.getByRole("tab", { name: "Smart Grid" }))
   expect(prompt().value).toBe("grid words")
+})
+
+const rowTotal = () => (JSON.parse(text("grid")) as unknown[]).length
+
+const paste = (value: string, target: Element = document.body) => {
+  let kept = true
+  act(() => {
+    kept = fireEvent.paste(target, { clipboardData: { getData: () => value } })
+  })
+  return !kept
+}
+
+const table = "Customer\tInvoice Amount\tDays Overdue\nAcme\t900\t40\nBolt\t12000\t50"
+
+it("appends pasted rows, moves to the first one, and takes them back", async () => {
+  const user = userEvent.setup()
+  app()
+  const before = rowTotal()
+  focused.length = 0
+  expect(paste(table)).toBe(true)
+  expect(rowTotal()).toBe(before + 2)
+  expect(screen.getAllByText("Pasted 2 rows from clipboard").length).toBeGreaterThan(0)
+  await waitFor(() => expect(focused).toHaveLength(1))
+  await user.click(button("Undo"))
+  expect(rowTotal()).toBe(before)
+  expect(text("grid")).not.toContain("Acme")
+})
+
+it("replaces the sheet with a pasted table, and puts the old one back", async () => {
+  const user = userEvent.setup()
+  app()
+  const before = text("grid")
+  expect(paste("Vendor\tOwner\nInitech\tSam")).toBe(true)
+  expect(rowTotal()).toBe(1)
+  expect(screen.getAllByText("Pasted 1 row from clipboard as a new table").length).toBeGreaterThan(0)
+  await user.click(button("Undo"))
+  expect(text("grid")).toBe(before)
+})
+
+it("leaves a paste alone in a text field, off the grid tab, and when it isn't a table", async () => {
+  const user = userEvent.setup()
+  app()
+  const before = text("grid")
+  expect(paste(table, screen.getByRole("textbox", { name: "cell editor" }))).toBe(false)
+  expect(paste("just a sentence")).toBe(false)
+  await user.click(screen.getByRole("tab", { name: "Action Timeline" }))
+  expect(paste(table)).toBe(false)
+  await user.click(screen.getByRole("tab", { name: "Smart Grid" }))
+  expect(text("grid")).toBe(before)
+})
+
+it("loads a template from the keyboard, keeps the tab, and undoes it with its flow", async () => {
+  const user = userEvent.setup()
+  app()
+  await user.click(screen.getByRole("tab", { name: "Automation Canvas" }))
+  const trigger = button(/^Load Template/)
+  trigger.focus()
+  await user.keyboard("{Enter}")
+  const options = await screen.findAllByRole("option", { name: /rows/ })
+  await waitFor(() => expect(document.activeElement).toBe(options[0]))
+  await user.keyboard("{End}")
+  expect(document.activeElement).toBe(options[2])
+  await user.keyboard("{Home}{ArrowDown}")
+  expect(document.activeElement).toBe(options[1])
+  await user.keyboard("{Escape}")
+  await waitFor(() => expect(document.activeElement).toBe(trigger))
+
+  await user.keyboard("{Enter}")
+  await waitFor(() => expect(document.activeElement?.getAttribute("role")).toBe("option"))
+  await user.keyboard("cust{Enter}")
+  expect((await screen.findAllByText("Loaded Customer Feedback Triage")).length).toBeGreaterThan(0)
+  expect(screen.getByTitle("Customer Feedback Triage")).toBeTruthy()
+  expect(screen.getByRole("tab", { name: "Automation Canvas" }).getAttribute("aria-selected")).toBe("true")
+  expect(screen.getAllByRole("option", { name: /Skip Free Plan/ })).not.toHaveLength(0)
+  await user.click(button("Undo"))
+  expect(screen.getByTitle("Overdue invoices")).toBeTruthy()
+  expect(screen.queryAllByRole("option", { name: /Skip Free Plan/ })).toHaveLength(0)
+})
+
+/** Answers a fill by giving every target a value, and a workflow prompt with one new step. */
+const stubAgents = () => {
+  const request = vi.fn(async (url: string, init: RequestInit) => {
+    const body = JSON.parse(init.body as string)
+    if (url === "/api/agent-workflow")
+      return Response.json([
+        {
+          action: "add_node",
+          before: "action-4",
+          node: { id: "f", kind: "filter", label: "Over $10,000" },
+        },
+        { action: "remove_node", nodeId: "missing" },
+      ])
+    return eventStream(
+      body.targetRowIds.flatMap((rowId: string) =>
+        body.targetColumnKeys.map((columnKey: string) => ({ rowId, columnKey, value: "Chase" }))
+      )
+    )
+  })
+  vi.stubGlobal("fetch", request)
+  return request
+}
+
+const ran = () => screen.findByText("4 / 4 steps run")
+
+it("wires the canvas from a prompt, as one undo step", async () => {
+  const request = stubAgents()
+  const user = userEvent.setup()
+  app()
+  await user.click(screen.getByRole("tab", { name: "Automation Canvas" }))
+  expect(prompt().placeholder).toBe("Add a filter for amounts over $10,000 before the Slack alert")
+  expect(screen.getByText("4 steps")).toBeTruthy()
+  await user.type(prompt(), "add a filter{Enter}")
+  await screen.findByText("1 / 1 changes applied")
+  expect(request.mock.calls[0]![0]).toBe("/api/agent-workflow")
+  expect(screen.getByText("5 steps")).toBeTruthy()
+  await user.keyboard("{Meta>}z{/Meta}")
+  expect(screen.getByText("4 steps")).toBeTruthy()
+  expect(screen.getAllByText("Undid canvas change").length).toBeGreaterThan(0)
+})
+
+it("runs the flow and takes the whole run back with Cmd+Z", async () => {
+  stubAgents()
+  const user = userEvent.setup()
+  app()
+  await user.click(screen.getByRole("tab", { name: "Automation Canvas" }))
+  await user.click(button("Run Flow"))
+  await ran()
+  expect(text("grid")).toContain("Chase")
+  await user.keyboard("{Meta>}z{/Meta}")
+  expect(text("grid")).not.toContain("Chase")
+  expect(screen.queryByText("4 / 4 steps run")).toBeNull()
+})
+
+it("undoes whichever of a canvas change and a run came last", async () => {
+  stubAgents()
+  const user = userEvent.setup()
+  app()
+  await user.click(screen.getByRole("tab", { name: "Automation Canvas" }))
+  await user.click(button("Run Flow"))
+  await ran()
+  await user.type(prompt(), "add a filter{Enter}")
+  await screen.findByText("5 steps")
+  await user.keyboard("{Meta>}z{/Meta}")
+  expect(screen.getByText("4 steps")).toBeTruthy()
+  expect(text("grid")).toContain("Chase")
+  await user.keyboard("{Meta>}z{/Meta}")
+  expect(text("grid")).not.toContain("Chase")
+})
+
+it("holds prompts and pasting while a flow runs, and can stop it from the grid", async () => {
+  let signal!: AbortSignal
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((_url: string, init: RequestInit) => {
+      signal = init.signal!
+      return new Promise<Response>(() => {})
+    })
+  )
+  const user = userEvent.setup()
+  app()
+  await user.click(screen.getByRole("tab", { name: "Automation Canvas" }))
+  await user.click(button("Run Flow"))
+  await waitFor(() => expect(signal).toBeTruthy())
+  await user.type(prompt(), "more")
+  expect(button("Run").hasAttribute("disabled")).toBe(true)
+  await user.click(screen.getByRole("tab", { name: "Smart Grid" }))
+  expect(screen.getByText("Flow running, 2 / 4 steps")).toBeTruthy()
+  expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1)
+  const before = rowTotal()
+  expect(paste(table)).toBe(true)
+  expect(rowTotal()).toBe(before)
+  expect(screen.getAllByText("Stop the agent before pasting.").length).toBeGreaterThan(0)
+  await user.click(button("Stop"))
+  expect(signal.aborted).toBe(true)
+  expect(screen.queryByText(/^Flow running/)).toBeNull()
 })

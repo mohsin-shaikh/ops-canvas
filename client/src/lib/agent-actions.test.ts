@@ -400,3 +400,73 @@ describe("timeline source", () => {
     expect(t.job().error).toContain(text)
   })
 })
+
+describe("workflow agent", () => {
+  const request = {
+    prompt: "add a filter",
+    workflow: { nodes: [], edges: [] },
+    selectedNodeIds: ["a"],
+    columns: [],
+  }
+  const connect = (to: string) => ({ action: "connect", from: "a", to })
+
+  function start(reply: unknown, applies: (to: string) => boolean = () => true) {
+    let job!: RunnerJob
+    const applied: string[] = []
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json(reply))
+    vi.stubGlobal("fetch", fetch)
+    const runner = createAgentRunner({
+      getGrid: () => null,
+      getRows: () => [],
+      onChange: (next) => (job = next),
+      mutationDelayMs: 100,
+      applyMutation: (mutation) => {
+        const { to } = mutation as { to: string }
+        applied.push(to)
+        return applies(to)
+      },
+    })
+    expect(runner.startWorkflow(request)).toBe(true)
+    return { runner, applied, fetch, job: () => job }
+  }
+
+  it("applies mutations one at a time and counts the ones that changed something", async () => {
+    const t = start([connect("b"), connect("no"), connect("c")], (to) => to !== "no")
+    expect(t.runner.runId()).toBeNull()
+    await tick()
+    expect(t.fetch.mock.calls[0]![0]).toBe("/api/agent-workflow")
+    expect(JSON.parse(t.fetch.mock.calls[0]![1].body as string)).toEqual(request)
+    expect(t.applied).toEqual(["b"])
+    expect(t.job()).toMatchObject({ kind: "workflow", status: "running", filled: 1, total: 3 })
+    t.runner.pause()
+    await tick(1000)
+    expect(t.applied).toEqual(["b"])
+    t.runner.resume()
+    await tick(1000)
+    expect(t.job()).toMatchObject({ status: "done", filled: 2, total: 2 })
+    expect(t.job().note).toBeUndefined()
+  })
+
+  it("notes when nothing changed, and rejects a reply that isn't mutations", async () => {
+    const none = start([])
+    await tick()
+    expect(none.job()).toMatchObject({ status: "done", note: "Nothing on the canvas changed" })
+    const bad = start([{ action: "add_node", node: { kind: "nope" } }])
+    await tick()
+    expect(bad.job()).toMatchObject({
+      status: "error",
+      error: "The agent server sent an unexpected response.",
+    })
+    expect(bad.applied).toEqual([])
+  })
+
+  it("stops between changes and settles finished()", async () => {
+    const t = start([connect("b"), connect("c")])
+    const ended = t.runner.finished()
+    await tick()
+    t.runner.stop()
+    await tick(1000)
+    expect(t.applied).toEqual(["b"])
+    await expect(ended).resolves.toMatchObject({ status: "idle" })
+  })
+})

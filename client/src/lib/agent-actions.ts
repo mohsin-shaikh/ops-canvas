@@ -1,3 +1,4 @@
+import type { AgentWorkflowRequest, WorkflowMutation } from "../types/workflow"
 import type {
   AgentFillRequest,
   AgentJob,
@@ -21,7 +22,7 @@ import {
 } from "./schedule"
 import { parseSse } from "./sse"
 
-export type JobKind = "fill" | "timeline"
+export type JobKind = "fill" | "timeline" | "workflow"
 
 export interface RunnerJob extends AgentJob {
   kind: JobKind
@@ -89,10 +90,15 @@ const unreachable = "Can't reach the agent server. Check that it's running on po
 const unexpected = "The agent server sent an unexpected response."
 const cutOff = "The agent's reply was cut off."
 const noMatch = "No blocks matched that instruction."
+const noChange = "Nothing on the canvas changed"
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
-async function post(url: string, body: AgentFillRequest | AgentTimelineRequest, signal: AbortSignal) {
+async function post(
+  url: string,
+  body: AgentFillRequest | AgentTimelineRequest | AgentWorkflowRequest,
+  signal: AbortSignal
+) {
   let response: Response
   try {
     response = await fetch(url, {
@@ -123,6 +129,48 @@ function isTimelineUpdate(value: unknown): value is TimelineUpdate {
   )
 }
 
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value)
+const optionalString = (value: unknown) => value === undefined || typeof value === "string"
+
+/** The text fields a node or a patch may carry, as the canvas expects them. */
+function isNodeFields({ label, prompt, outputs, operation, condition }: Record<string, unknown>) {
+  return (
+    optionalString(label) &&
+    optionalString(prompt) &&
+    (outputs === undefined ||
+      (Array.isArray(outputs) && outputs.every((item) => typeof item === "string"))) &&
+    (operation === undefined || ["flag", "export", "slack"].includes(operation as string)) &&
+    (condition === undefined ||
+      (isObject(condition) &&
+        typeof condition.columnKey === "string" &&
+        typeof condition.op === "string" &&
+        typeof condition.value === "string"))
+  )
+}
+
+function isMutation(value: unknown): value is WorkflowMutation {
+  if (!isObject(value)) return false
+  const { action, node, patch, nodeId, from, to, before, after } = value
+  if (action === "add_node")
+    return (
+      isObject(node) &&
+      ["trigger", "filter", "model", "action"].includes(node.kind as string) &&
+      typeof node.label === "string" &&
+      isNodeFields(node) &&
+      optionalString(before) &&
+      optionalString(after)
+    )
+  if (action === "remove_node") return typeof nodeId === "string"
+  if (action === "update_node")
+    return typeof nodeId === "string" && isObject(patch) && isNodeFields(patch)
+  return (
+    (action === "connect" || action === "disconnect") &&
+    typeof from === "string" &&
+    typeof to === "string"
+  )
+}
+
 export interface AgentRunnerOptions {
   getGrid(): OpsGridHandle | null
   /** Must reflect a write as soon as it is applied, not after the next render. */
@@ -133,6 +181,10 @@ export interface AgentRunnerOptions {
   onApply?(change: CellChange): void
   onChange(job: RunnerJob): void
   delayMs?: number
+  /** Applies one mutation to the latest workflow; false when it changed nothing. */
+  applyMutation?(mutation: WorkflowMutation): boolean
+  /** Between canvas changes, so each one can be seen. */
+  mutationDelayMs?: number
 }
 
 export interface AgentStart {
@@ -140,6 +192,8 @@ export interface AgentStart {
   rows: Sheet["rows"]
   columns: Sheet["columns"]
   targets: CellRef[]
+  /** Records the writes under this id, so several jobs can undo as one. */
+  runId?: string
 }
 
 export interface TimelineStart {
@@ -150,8 +204,13 @@ export interface TimelineStart {
   targetRowIds: string[]
 }
 
+export type WorkflowStart = AgentWorkflowRequest
+
 interface Run {
   id: string
+  /** Carries on after a pause. */
+  advance(): void
+  mutations: WorkflowMutation[]
   /** Keys the user edited since the job started. */
   edited: Set<string>
   abort: AbortController
@@ -175,7 +234,8 @@ const maxBacklogMs = 5_000
 let runs = 0
 
 export function createAgentRunner(options: AgentRunnerOptions) {
-  const { getGrid, getRows, onChange, delayMs = 180 } = options
+  const { getGrid, getRows, onChange, delayMs = 180, mutationDelayMs = 400 } = options
+  let waiting: ((job: RunnerJob) => void)[] = []
   let job = idleJob
   let run: Run | null = null
 
@@ -191,6 +251,9 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     }
     run = null
     set(patch)
+    const done = waiting
+    waiting = []
+    for (const resolve of done) resolve(job)
   }
 
   function write(runId: string, update: CellUpdate) {
@@ -371,10 +434,51 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     pump(current)
   }
 
-  function begin(kind: JobKind, keys: string[]) {
+  /** Applies the reply's mutations one at a time. */
+  function step(current: Run) {
+    if (run !== current || current.paused || current.timer !== undefined) return
+    const mutation = current.mutations.shift()
+    if (!mutation) return end({ status: "done", note: job.filled ? undefined : noChange })
+    let changed: boolean
+    try {
+      if (!options.applyMutation) throw new Error("The canvas isn't available.")
+      changed = options.applyMutation(mutation)
+    } catch (error) {
+      return end({ status: "error", error: message(error) })
+    }
+    // The callback may have stopped the job.
+    if (run !== current) return
+    set(changed ? { filled: job.filled + 1 } : { total: job.total - 1 })
+    if (!current.mutations.length) return step(current)
+    current.timer = setTimeout(() => {
+      current.timer = undefined
+      step(current)
+    }, mutationDelayMs)
+  }
+
+  async function loadWorkflow(current: Run, request: WorkflowStart) {
+    let data: unknown
+    try {
+      const response = await post("/api/agent-workflow", request, current.abort.signal)
+      data = await response.json().catch(() => undefined)
+      if (!Array.isArray(data) || !data.every(isMutation)) throw new Error(unexpected)
+    } catch (error) {
+      if (run === current) end({ status: "error", error: message(error) })
+      return
+    }
+    if (run !== current) return
+    current.mutations = [...(data as WorkflowMutation[])]
+    current.received.add("reply")
+    set({ status: current.paused ? "paused" : "running", total: current.mutations.length })
+    step(current)
+  }
+
+  function begin(kind: JobKind, keys: string[], id?: string) {
     const pending = new Set(keys)
-    run = {
-      id: `run-${Date.now().toString(36)}-${++runs}`,
+    const current: Run = {
+      id: id ?? `run-${Date.now().toString(36)}-${++runs}`,
+      advance: () => (kind === "workflow" ? step(current) : pump(current)),
+      mutations: [],
       edited: new Set(),
       abort: new AbortController(),
       pending,
@@ -385,9 +489,10 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       peak: 0,
       nextAt: 0,
     }
+    run = current
     job = idleJob
     set({ kind, status: "thinking", total: pending.size })
-    return run
+    return current
   }
 
   function stop() {
@@ -405,7 +510,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     /** Returns false when a job is already active or there is nothing to do. */
     start(args: AgentStart): boolean {
       if (run || !args.targets.length || !args.prompt.trim()) return false
-      const current = begin("fill", args.targets.map(cellKey))
+      const current = begin("fill", args.targets.map(cellKey), args.runId)
       current.types = new Map(args.columns.map((column) => [column.key, column.type]))
       void load(current, args)
       return true
@@ -415,8 +520,18 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       void loadTimeline(begin("timeline", []), args)
       return true
     },
-    /** The active job's run id. */
-    runId: () => run?.id ?? null,
+    startWorkflow(request: WorkflowStart): boolean {
+      // Before the reply there is nothing to apply, so a pause has nothing to step through.
+      if (run || !request.prompt.trim()) return false
+      void loadWorkflow(begin("workflow", []), request)
+      return true
+    },
+    /** Resolves with the job as it ended, stopped ones too; at once when none is active. */
+    finished(): Promise<RunnerJob> {
+      return run ? new Promise((resolve) => waiting.push(resolve)) : Promise.resolve(job)
+    },
+    /** The run id of the active job that writes cells. */
+    runId: () => (run && job.kind !== "workflow" ? run.id : null),
     pause() {
       if (!run || run.paused) return
       run.paused = true
@@ -428,7 +543,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       if (!run?.paused) return
       run.paused = false
       set({ status: run.received.size ? "running" : "thinking" })
-      pump(run)
+      run.advance()
     },
     stop,
     dismiss,

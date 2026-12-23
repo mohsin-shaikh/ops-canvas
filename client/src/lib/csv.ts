@@ -2,8 +2,8 @@ import type { ColumnType, OpsColumn, OpsRow, Sheet } from "../types/workspace"
 import { clampHours, isIsoDate, MAX_HOURS, toWorkday } from "./schedule"
 
 /** Header labels for the schedule fields. They are columns in the CSV, not grid columns. */
-const SCHEDULE_DATE_LABEL = "Scheduled Date"
-const DURATION_LABEL = "Duration (hours)"
+export const SCHEDULE_DATE_LABEL = "Scheduled Date"
+export const DURATION_LABEL = "Duration (hours)"
 
 const MAX_TEXT_SAMPLE = 48
 const MIN_WIDTH = 90
@@ -12,7 +12,23 @@ const MAX_NUMERIC_DIGITS = 15
 
 /* ---------- RFC 4180 record splitting ---------- */
 
-function splitRecords(text: string): string[][] {
+/** Index of the quote that closes a quoted cell opened at `start`, or -1 when none does. */
+function closingQuote(text: string, start: number): number {
+  let j = start + 1
+  while (j < text.length) {
+    if (text[j] !== '"') j += 1
+    else if (text[j + 1] === '"') j += 2
+    else return j
+  }
+  return -1
+}
+
+/**
+ * Splits text into records of cells. Quotes follow RFC 4180. In lenient mode (for
+ * pasted text) a quote opens a cell only at its start, and a quote with no closing
+ * partner is kept as a literal character instead of throwing.
+ */
+export function splitRecords(text: string, delimiter = ",", lenient = false): string[][] {
   const records: string[][] = []
   let record: string[] = []
   let field = ""
@@ -36,10 +52,15 @@ function splitRecords(text: string): string[][] {
       }
       continue
     }
-    if (ch === '"') {
-      inQuotes = true
-      i += 1
-    } else if (ch === ",") {
+    if (ch === '"' && (!lenient || field === "")) {
+      if (lenient && closingQuote(text, i) === -1) {
+        field += ch
+        i += 1
+      } else {
+        inQuotes = true
+        i += 1
+      }
+    } else if (ch === delimiter) {
       record.push(field)
       field = ""
       i += 1
@@ -128,6 +149,28 @@ function parseNumeric(raw: string): Numeric | null {
   return { canonical: (negative ? "-" : "") + s, body: s }
 }
 
+/** Leading zeros and very long digit runs are ids, so they stay text. */
+function keepsAsNumber(n: Numeric): boolean {
+  return !/^0\d/.test(n.body) && n.body.replace(/\./g, "").length <= MAX_NUMERIC_DIGITS
+}
+
+export function isBooleanText(value: string): boolean {
+  return normalizeBool(value.trim()) !== null
+}
+
+export function isNumberText(value: string): boolean {
+  return parseNumeric(value.trim()) !== null
+}
+
+/** Converts one value to a column's stored form, as parseCsv does. A value that does not fit stays as typed. */
+export function normalizeCell(raw: string, type: ColumnType): string {
+  const value = raw.trim()
+  if (value === "" || type === "text") return value
+  if (type === "boolean") return normalizeBool(value) ?? value
+  const numeric = parseNumeric(value)
+  return numeric && keepsAsNumber(numeric) ? numeric.canonical : value
+}
+
 function looksLikeIdHeader(tokens: string[]): boolean {
   return tokens.some(
     (t) => t === "id" || t === "ids" || t.startsWith("zip") || t.startsWith("phone"),
@@ -161,10 +204,8 @@ function analyzeColumn(label: string, raw: string[]): AnalyzedColumn {
   const allNumeric = raw.every((_, i) => raw[i] === "" || numerics[i] !== null)
   if (!allNumeric) return { type: "text", values: raw }
 
-  const bodies = numerics.filter((n): n is Numeric => n !== null).map((n) => n.body)
-  const hasLeadingZero = bodies.some((b) => /^0\d/.test(b))
-  const hasLongId = bodies.some((b) => b.replace(/\./g, "").length > MAX_NUMERIC_DIGITS)
-  if (hasLeadingZero || hasLongId) return { type: "text", values: raw }
+  const numbers = numerics.filter((n): n is Numeric => n !== null)
+  if (!numbers.every(keepsAsNumber)) return { type: "text", values: raw }
 
   const hasDollar = nonEmpty.some((v) => v.includes("$"))
   const amountHeader = /amount|price|total|balance|cost/.test(joined)
@@ -191,7 +232,7 @@ function estimateWidth(label: string, values: string[]): number {
 /* ---------- Schedule columns ---------- */
 
 /** "8", "2.5", ".5": a plain positive number no greater than the grid's maximum. */
-function isScheduleHours(value: string): boolean {
+export function isScheduleHours(value: string): boolean {
   if (!/^(\d+\.?\d*|\.\d+)$/.test(value)) return false
   const n = Number(value)
   return n > 0 && n <= MAX_HOURS
@@ -241,10 +282,18 @@ export function parseCsv(text: string, name = "Untitled"): Sheet {
   }
 
   const records = splitRecords(source).filter((r) => !isBlankRecord(r))
-  const header = records[0]
-  if (!header) {
+  if (!records[0]) {
     throw new Error("No header row found. The first non-blank line should contain column names.")
   }
+  return sheetFromRecords(records, name)
+}
+
+/**
+ * Builds a Sheet from records whose first record is the header. Blank records must
+ * already be removed. Types, keys, widths and schedule columns are inferred as parseCsv does.
+ */
+export function sheetFromRecords(records: string[][], name = "Untitled"): Sheet {
+  const header = records[0] ?? []
   const body = records.slice(1)
 
   const width = body.reduce((max, r) => Math.max(max, r.length), header.length)
