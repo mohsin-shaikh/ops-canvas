@@ -23,6 +23,18 @@ npm run typecheck
 npm run build       # client build goes to client/dist
 ```
 
+## What it does
+
+The GIF at the top shows the **Smart Grid**. The same rows also drive two other views.
+
+**Action Timeline:** each row is a follow-up on a calendar. Ask the agent to reschedule them, then review the moves.
+
+![Asked to push overdue follow-ups over 40 days to Thursday, the agent moves four of them and marks them for review](docs/timeline.gif)
+
+**Automation Canvas:** chain triggers, filters, model steps and actions into a flow, then run it on the sheet. The Slack step is simulated; nothing is sent.
+
+![A four-step flow narrows ten invoices to three, fills their Category and Follow-Up Action, and the results appear in the sheet](docs/automation.gif)
+
 ## Agent settings
 
 The chips beside the agent prompt show the model, rows per batch, auto-approve and dry run. Click the model or rows chip to open the settings panel, or toggle auto-approve and dry run right there. **Agent settings** is also in Cmd+K (Ctrl+K), and the prompt takes commands such as "Switch to Gemini, set batch size to 20, and turn on auto-approve".
